@@ -11,6 +11,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use rusqlite::trace::{TraceEvent, TraceEventCodes};
 use wafer_block::{
     context::Context,
     streams::{input::InputStream, output::OutputStream},
@@ -35,10 +36,11 @@ static STATEMENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// two traced tests running at once would read each other's statements.
 static TRACED: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// SQLite also traces the statements it runs inside one (a `pragma_*`
-/// table-valued function's `PRAGMA`), prefixed `-- `; those are not
-/// statements the service sent, so they are not counted.
-fn trace(sql: &str) {
+/// Records a statement as SQLite starts running it. SQLite also reports the
+/// statements it runs inside one (a `pragma_*` table-valued function's
+/// `PRAGMA`) as an SQL comment, prefixed `-- `; those are not statements the
+/// service sent, so they are not counted.
+fn record_statement(sql: &str) {
     if !sql.starts_with("-- ") {
         STATEMENTS.lock().unwrap().push(sql.to_string());
     }
@@ -52,7 +54,15 @@ fn drain_statements() -> Vec<String> {
 /// An in-memory service whose connection records every statement.
 fn traced_service() -> SQLiteDatabaseService {
     let mut conn = rusqlite::Connection::open_in_memory().expect("open in-memory sqlite");
-    conn.trace(Some(trace));
+    conn.trace_v2(
+        TraceEventCodes::SQLITE_TRACE_STMT,
+        Some(|event: TraceEvent<'_>| {
+            if let TraceEvent::Stmt(_, sql) = event {
+                record_statement(sql);
+            }
+        }),
+    )
+    .expect("register the statement trace");
     SQLiteDatabaseService::new(conn)
 }
 

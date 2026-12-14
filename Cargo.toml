@@ -87,7 +87,7 @@ percent-encoding = "2"
 ipnet = "2"
 
 # SQLite
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 
 # WASM
 wasmi = "2.0"
