@@ -753,7 +753,7 @@ impl SqliteVecService {
 /// The filter argument is the same for every row of a statement, so it is
 /// parsed once and cached as SQLite auxiliary data. A `NULL` metadata column
 /// is absent metadata; text that is not JSON is an error, not a mismatch.
-fn metadata_filter_fn(ctx: &Context<'_>) -> rusqlite::Result<bool> {
+fn metadata_filter_fn(ctx: &mut Context<'_>) -> rusqlite::Result<bool> {
     let filter = ctx.get_or_create_aux(1, |value| -> Result<MetadataFilter, BoxError> {
         Ok(serde_json::from_str(value.as_str()?)?)
     })?;
