@@ -940,6 +940,57 @@ mod tests {
             .unwrap();
     }
 
+    /// Raw SQL is one statement on both raw paths. `exec_raw` has refused a
+    /// second statement since before rusqlite 0.43; from 0.43 `query_raw`
+    /// does too, where it used to run the first statement and drop the rest
+    /// without a word. SQL with no statement at all (empty, or only a
+    /// comment) is refused rather than answered with no rows.
+    #[tokio::test]
+    async fn raw_sql_is_exactly_one_statement() {
+        let svc = make_test_svc();
+        exec_batch_for_tests(&svc, "CREATE TABLE one_stmt (id TEXT PRIMARY KEY);").await;
+        // `DatabaseService`'s, not `DbExec`'s: the path a block's call takes.
+        let query = |sql: &'static str| DatabaseService::query_raw(&svc, sql, &[]);
+
+        for sql in [
+            "SELECT id FROM one_stmt; SELECT id FROM one_stmt",
+            "SELECT id FROM one_stmt; DELETE FROM one_stmt",
+        ] {
+            let err = query(sql)
+                .await
+                .expect_err("query_raw must refuse a second statement");
+            assert!(
+                err.to_string().contains("Multiple statements"),
+                "{sql}: {err}"
+            );
+        }
+        let err = DatabaseService::exec_raw(
+            &svc,
+            "INSERT INTO one_stmt (id) VALUES ('a'); INSERT INTO one_stmt (id) VALUES ('b')",
+            &[],
+        )
+        .await
+        .expect_err("exec_raw must refuse a second statement");
+        assert!(err.to_string().contains("Multiple statements"), "{err}");
+
+        for sql in ["", "   ", "-- only a comment"] {
+            query(sql)
+                .await
+                .expect_err("query_raw must refuse SQL with no statement");
+        }
+
+        // Neither refused write ran any of its statements.
+        let rows = query("SELECT id FROM one_stmt")
+            .await
+            .expect("one statement runs");
+        assert!(rows.is_empty(), "{rows:?}");
+
+        // A trailing semicolon or comment is not a second statement.
+        query("SELECT id FROM one_stmt; -- done")
+            .await
+            .expect("a trailing comment is not a statement");
+    }
+
     async fn seed_rows(
         svc: &SQLiteDatabaseService,
         collection: &str,

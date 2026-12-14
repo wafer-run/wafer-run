@@ -4,6 +4,17 @@
 
 ### Breaking changes
 
+- **Native SQLite's `query_raw` refuses SQL that is not exactly one
+  statement** (rusqlite 0.32 -> 0.43, for RUSTSEC-2026-0459 in the bundled
+  SQLite). A second statement after the first was run silently dropped
+  there: only the first ran. It is now refused with "Multiple statements
+  provided", as `exec_raw` already refused it, and as PostgreSQL's prepared
+  statements refuse it. SQL with no statement at all (empty, or only a
+  comment) is refused too, where it read as no rows. Both are
+  `DatabaseError::Internal`, the class a malformed statement already had on
+  SQLite. A trailing `;` or comment is still one statement. Send statements
+  one call each, or as one `exec_raw_transaction`.
+
 - **A block's transient `Init` failure is classed by what the attempt's own
   database calls saw, and the database has three classes:
   `database.unavailable`, `database.contended`,
