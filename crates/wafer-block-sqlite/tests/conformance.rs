@@ -10,7 +10,7 @@
 //!
 //! [`DatabaseService`]: wafer_core::interfaces::database::service::DatabaseService
 
-use wafer_block_sqlite::service::SQLiteDatabaseService;
+use wafer_block_sqlite::service::{SQLiteDatabaseService, StatementLimits};
 use wafer_core::interfaces::database::conformance::{
     run_conformance, run_existence_probe_conformance, run_two_instance_conformance,
 };
@@ -65,6 +65,32 @@ async fn sqlite_database_service_is_conformant_file_backed() {
         svc.reader_count() > 0,
         "file-backed service must open reader workers, or this test exercises \
          the same single-connection configuration as the in-memory suite above"
+    );
+    run_conformance(&svc).await;
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Same suite, on a service that refuses what Cloudflare D1 refuses: more
+/// than 100 bound values, a `LIKE` or `GLOB` pattern of more than 50 bytes, a
+/// value of more than 2,000,000 bytes and a statement of more than 100,000.
+/// Every op of the suite must stay within them.
+#[tokio::test]
+async fn sqlite_is_conformant_under_d1s_limits() {
+    let svc = SQLiteDatabaseService::open_in_memory_with_limits(StatementLimits::D1)
+        .expect("open in-memory sqlite with D1's limits");
+    run_conformance(&svc).await;
+}
+
+/// [`sqlite_is_conformant_under_d1s_limits`] with real reader connections,
+/// each held to the same limits.
+#[tokio::test]
+async fn sqlite_is_conformant_under_d1s_limits_file_backed() {
+    let path = tempdb_path("d1-limits");
+    let svc = SQLiteDatabaseService::open_with_limits(path.to_str().unwrap(), StatementLimits::D1)
+        .expect("open file-backed sqlite with D1's limits");
+    assert!(
+        svc.reader_count() > 0,
+        "file-backed service must open reader workers"
     );
     run_conformance(&svc).await;
     let _ = std::fs::remove_file(&path);

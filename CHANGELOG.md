@@ -4,6 +4,35 @@
 
 ### Breaking changes
 
+- **On SQLite and Cloudflare D1 long lists and long text filters fit D1's
+  limits:** 100 bound values in a statement and 50 bytes in a `LIKE` or
+  `GLOB` pattern. A caller that compares the SQL text or its parameters sees
+  the new forms. Short lists and short prefixes keep theirs, and PostgreSQL's
+  are unchanged.
+  - `In` with more than 25 elements: `col IN (SELECT +value FROM
+    json_each(?))`, the list bound as its JSON text. D1 counts each element
+    as one row read, and takes a list of at most 2,000,000 bytes. A list
+    that holds a number which is not a 64-bit integer stays one bound value
+    per element, whatever its length. In a list bound as JSON text an integer
+    above 2^53 also finds a floating-point value that it equals only after
+    rounding.
+  - `ContainsIgnoreCase`: `instr(lower(col), lower(?)) > 0`. A search text
+    that holds a NUL is searched for literally; before, reading stopped at
+    the NUL.
+  - `StartsWith` with a `GLOB` pattern of more than 50 bytes: `col >= ?
+    COLLATE BINARY AND col < ? COLLATE BINARY AND substr(col, 1, length(?))
+    = ? COLLATE BINARY`, the range of the texts that begin with the prefix.
+    An index with the default `BINARY` collation serves it, as it serves the
+    pattern.
+  - What counts against D1's 100 bound values in one statement: each element
+    of a list of up to 25, and of any list with a number which is not a
+    64-bit integer; one value for a longer list; one for a search text; one
+    for a prefix, or up to four for a long one.
+  - `introspect::build_list_tables_like` on SQLite: `name >= ?1 AND
+    name < ?2`, so it returns two parameters (one when no text is above
+    every match, as for an empty prefix). Letter case is significant, as it
+    is on PostgreSQL: `App_` does not list `app_users`.
+
 - **Native SQLite's `query_raw` refuses SQL that is not exactly one
   statement** (rusqlite 0.32 -> 0.43, for RUSTSEC-2026-0459 in the bundled
   SQLite). A second statement after the first was run silently dropped
@@ -2422,6 +2451,14 @@
 
 ### Added
 
+- `wafer_block_sqlite::service::StatementLimits`: the most one statement may
+  ask of SQLite, in bound values, bytes of a `LIKE`/`GLOB` pattern, bytes of
+  one value and bytes of the statement. `StatementLimits::D1` holds
+  Cloudflare D1's documented limits (100, 50, 2,000,000 and 100,000).
+  `SQLiteDatabaseService::open_with_limits` and `open_in_memory_with_limits`
+  open a service that holds its write connection and every reader to them, so
+  a native test refuses what D1 refuses. `open` and `open_in_memory` keep
+  SQLite's own limits.
 - Typed catalog reads for a database browser, so its reads stop going
   through `query_raw`: `database.catalog_tables`, `database.catalog_columns`
   and `database.catalog_row_count` (`ServiceOp::DATABASE_CATALOG_*`, in

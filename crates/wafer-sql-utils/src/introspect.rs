@@ -12,7 +12,9 @@
 //! `pg_table_is_visible`, which is true for the tables an unqualified name
 //! reaches. None of them names a schema.
 
-use crate::{ident::validate_ident, vector::escape_like, Backend, SqlBuildError};
+use crate::{
+    ident::validate_ident, query::prefix_upper_bound, vector::escape_like, Backend, SqlBuildError,
+};
 
 /// The Postgres relation kinds an unqualified table name in a statement can
 /// read from: ordinary, partitioned and foreign tables, and views — the set
@@ -76,24 +78,36 @@ pub fn build_list_tables(backend: Backend) -> String {
     }
 }
 
-/// Build query to list tables whose name starts with `prefix`.
+/// Build query to list tables whose name starts with `prefix`, letter case
+/// significant.
 ///
-/// Returns (sql, params) with one parameter for the LIKE pattern. The prefix
-/// is matched literally: its `_`, `%` and `\\` are escaped under
-/// `ESCAPE '\\'`, so `app_` does not also match `appx…`. On both dialects
-/// the candidates are the ones [`build_list_tables`] lists, so a prefix never
-/// reaches an engine's internal tables.
+/// Returns `(sql, params)`. The prefix is matched literally, so `app_` does
+/// not also match `appx…`. On both dialects the candidates are the ones
+/// [`build_list_tables`] lists, so a prefix never reaches an engine's
+/// internal tables.
+///
+/// SQLite: the names from the prefix (`?1`) up to the first text above every
+/// name that starts with it (`?2`). When no text is above them all, as for an
+/// empty prefix, the range has no upper end and there is one parameter.
+/// Postgres: one parameter, the `LIKE` pattern, with the prefix's `_`, `%`
+/// and `\\` escaped.
 pub fn build_list_tables_like(prefix: &str, backend: Backend) -> (String, Vec<serde_json::Value>) {
-    let pattern = format!("{}%", escape_like(prefix));
     match backend {
-        Backend::Sqlite => (
-            format!(
-                "SELECT name FROM sqlite_master WHERE type='table'{} \
-                 AND name LIKE ?1 ESCAPE '\\' ORDER BY name",
-                sqlite_not_reserved()
-            ),
-            vec![serde_json::Value::String(pattern)],
-        ),
+        Backend::Sqlite => {
+            let mut range = "name >= ?1".to_string();
+            let mut params = vec![serde_json::Value::String(prefix.to_string())];
+            if let Some(above) = prefix_upper_bound(prefix) {
+                range.push_str(" AND name < ?2");
+                params.push(serde_json::Value::String(above));
+            }
+            (
+                format!(
+                    "SELECT name FROM sqlite_master WHERE type='table'{} AND {range} ORDER BY name",
+                    sqlite_not_reserved()
+                ),
+                params,
+            )
+        }
         Backend::Postgres => (
             format!(
                 "SELECT c.relname::text AS name FROM pg_catalog.pg_class c \
@@ -101,7 +115,10 @@ pub fn build_list_tables_like(prefix: &str, backend: Backend) -> (String, Vec<se
                  WHERE c.relkind IN {PG_TABLE_KINDS} AND pg_catalog.pg_table_is_visible(c.oid) \
                  AND {PG_NOT_SYSTEM_SCHEMA} AND c.relname LIKE $1 ESCAPE E'\\\\' ORDER BY c.relname"
             ),
-            vec![serde_json::Value::String(pattern)],
+            vec![serde_json::Value::String(format!(
+                "{}%",
+                escape_like(prefix)
+            ))],
         ),
     }
 }
@@ -632,8 +649,20 @@ mod tests {
     #[test]
     fn test_list_tables_like() {
         let (sql, params) = build_list_tables_like("custom_", Backend::Sqlite);
-        assert!(sql.contains("LIKE"));
-        assert_eq!(params[0], serde_json::json!("custom\\_%"));
+        assert!(
+            sql.ends_with(" AND name >= ?1 AND name < ?2 ORDER BY name"),
+            "{sql}"
+        );
+        assert_eq!(params, ["custom_", "custom`"].map(serde_json::Value::from));
+
+        // Every name is above an empty prefix, and no text is above them all.
+        let (sql, params) = build_list_tables_like("", Backend::Sqlite);
+        assert!(sql.ends_with(" AND name >= ?1 ORDER BY name"), "{sql}");
+        assert_eq!(params, [""].map(serde_json::Value::from));
+
+        let (sql, params) = build_list_tables_like("custom_", Backend::Postgres);
+        assert!(sql.contains("c.relname LIKE $1 ESCAPE"), "{sql}");
+        assert_eq!(params, [r"custom\_%"].map(serde_json::Value::from));
     }
 
     #[test]
@@ -809,12 +838,23 @@ mod tests {
         }
     }
 
-    /// The prefix is matched literally: `_` and `%` in it are not wildcards.
+    /// The prefix is matched literally: `_` and `%` in it are not wildcards,
+    /// and a letter matches only itself in the same case.
     #[test]
     fn list_tables_like_sqlite_matches_the_prefix_literally() {
-        let tables = ["app_users", "appxusers", "app%x", "apply"];
+        let tables = ["app_users", "appxusers", "app%x", "apply", "APP_jobs"];
         assert_eq!(listed_on_sqlite(&tables, Some("app_")), ["app_users"]);
+        assert_eq!(listed_on_sqlite(&tables, Some("APP_")), ["APP_jobs"]);
         assert_eq!(listed_on_sqlite(&tables, Some("app%")), ["app%x"]);
+    }
+
+    /// An empty prefix lists what [`build_list_tables`] lists.
+    #[test]
+    fn list_tables_like_sqlite_with_an_empty_prefix_lists_every_table() {
+        let tables = ["users", "Zed", "\u{10FFFF}last"];
+        let all = listed_on_sqlite(&tables, None);
+        assert_eq!(all.len(), 4, "the three and `auto`: {all:?}");
+        assert_eq!(listed_on_sqlite(&tables, Some("")), all);
     }
 
     #[test]

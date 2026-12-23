@@ -87,7 +87,9 @@ percent-encoding = "2"
 ipnet = "2"
 
 # SQLite
-rusqlite = { version = "0.43", features = ["bundled"] }
+# `limits` sets a connection's run-time statement limits
+# (`wafer_block_sqlite::service::StatementLimits`).
+rusqlite = { version = "0.43", features = ["bundled", "limits"] }
 
 # WASM
 wasmi = "2.0"
