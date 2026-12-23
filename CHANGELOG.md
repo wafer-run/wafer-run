@@ -145,6 +145,17 @@
     - Embedder `Context` implementations compile unchanged; return a record
       from `init_attempt_record` to have their contexts' calls attributed.
 
+- **On Unix, local storage writes every object with mode 0600 and creates
+  every folder with mode 0700.** Only the user the server runs as, and root,
+  can open them. This holds for `LocalStorageService`'s `put`,
+  `put_streaming` and `create_folder`, for the folders of a key, and for the
+  storage root when `new` creates it. Missing folders above the root get the
+  default mode. A folder that exists keeps its mode, and so does a stored
+  file until its key is written again.
+  - Migrate: a program that reads the storage root itself, such as a web
+    server or a backup job, has to run as the server's user or as root, or
+    read the objects through the storage block.
+
 - **The inspector serves two data routes, and its UI renders the
   runtime's types as they are.** `wafer-run/inspector` answers
   `{mount}/app` and `{mount}/webmcp` with data; every other path, the mount
@@ -3162,6 +3173,19 @@
 
 ### Fixed
 
+- `storage.put` sends an object's bytes as a MessagePack byte string, so a
+  request is as large as the object plus a few dozen bytes, whatever the
+  bytes are. The Rust types stay the same, and old and new guests and hosts
+  work together in every combination: `wire::storage::PutRequest::data`
+  still decodes from an array of numbers, and a host of an earlier version
+  reads the byte string. A JSON guest sends an array of numbers, as before.
+  Text is refused, as before; the error now names both forms, and the
+  `storage@v1` schema describes the array.
+- The schemas in `wafer_block::interfaces`, which the inspector shows,
+  describe bytes as they are sent. The request `body` of `network.do` and
+  `network.do_streaming` and the `bytes` that `crypto.random_bytes` answers
+  with are arrays of numbers from 0 to 255. `storage.get` and `network.do`
+  answer with raw bytes, in the chunk after the header.
 - **`validate_all_block_configs` logs one line per call, not one per
   block.** When the config source failed, the validator wrote a line per
   config-declaring block, each with the source's error text. A source that

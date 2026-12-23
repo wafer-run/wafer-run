@@ -6228,6 +6228,7 @@ dependencies = [
  "base64ct",
  "chrono",
  "futures",
+ "libc",
  "same-file",
  "tokio",
  "tracing",
