@@ -13,7 +13,7 @@
 
 use std::sync::Arc;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use wafer_block::{
     core_types::MetaEntry, http_codec::classify_response_meta, response::cookie_meta,
 };
@@ -131,6 +131,91 @@ async fn halt_emits_only_response_meta() {
         json["meta"]["resp.content_type"],
         "text/plain; charset=utf-8"
     );
+}
+
+/// The meta of a response under `status`, built from the request message,
+/// with its `Content-Type` under both keys a block can write one to.
+fn response_meta_under(status: &str) -> Vec<MetaEntry> {
+    let mut msg = with_session_cookie(request_with_secrets("GET"));
+    msg.set_meta("resp.status", status);
+    msg.set_meta("resp.content_type", "text/plain");
+    msg.set_meta("resp.header.content-type", "text/plain");
+    msg.set_meta("resp.header.ETag", "\"v1\"");
+    msg.meta
+}
+
+/// [`response_meta_under`] as a host receives it when `status` has no body:
+/// the status, the header and the cookie, and no `Content-Type`.
+fn meta_without_a_body(status: &str) -> Value {
+    json!({
+        "resp.status": status,
+        "resp.header.ETag": "\"v1\"",
+        SESSION_COOKIE_KEY: SESSION_COOKIE,
+    })
+}
+
+/// 204, 205 and 304 reach the host without the block's body, whether that is
+/// text or bytes that are not UTF-8.
+#[tokio::test]
+async fn respond_under_a_status_without_a_body_carries_none() {
+    for status in ["204", "205", "304"] {
+        for body in [b"dropped".to_vec(), vec![0xFF, 0x00]] {
+            let meta = response_meta_under(status);
+            let raw = output_to_json(OutputStream::respond_with_meta(body, meta)).await;
+            let json: Value = serde_json::from_str(&raw).expect("valid JSON");
+            assert_eq!(
+                json,
+                json!({
+                    "action": "respond",
+                    "body": "",
+                    "meta": meta_without_a_body(status),
+                })
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn halt_under_a_status_without_a_body_carries_none() {
+    for status in ["204", "205", "304"] {
+        let meta = response_meta_under(status);
+        let raw = output_to_json(OutputStream::halt(b"dropped".to_vec(), meta)).await;
+        let json: Value = serde_json::from_str(&raw).expect("valid JSON");
+        assert_eq!(
+            json,
+            json!({
+                "action": "halt",
+                "body_base64": "",
+                "meta": meta_without_a_body(status),
+            })
+        );
+    }
+}
+
+/// A block can send one status ahead of its body and another with its
+/// terminal. The host receives the last, and that one decides whether there
+/// is a body.
+#[tokio::test]
+async fn the_status_a_host_receives_decides_about_the_body() {
+    for (first, last, body) in [("200", "204", ""), ("204", "200", "body")] {
+        let status = |value: &str| MetaEntry {
+            key: "resp.status".into(),
+            value: value.into(),
+        };
+        let (output, sink, _cancel) = OutputStream::new_streaming();
+        sink.send_meta(status(first)).await.unwrap();
+        sink.send_chunk(b"body".to_vec()).await.unwrap();
+        sink.complete(vec![status(last)]).await.unwrap();
+        let json: Value = serde_json::from_str(&output_to_json(output).await).expect("valid JSON");
+        assert_eq!(
+            json,
+            json!({
+                "action": "respond",
+                "body": body,
+                "meta": { "resp.status": last },
+            })
+        );
+    }
 }
 
 #[tokio::test]

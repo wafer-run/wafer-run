@@ -102,9 +102,10 @@ pub fn http_to_message(
 /// - [`OpenedResponse::Buffered`]: the stream is collected and its terminal
 ///   event rendered by [`wafer_block::http_codec::collect_http_response`]
 ///   (`Complete`/`Halt` → body+meta, `Error` → status from
-///   [`wafer_block::ErrorCode`] + JSON body, `Drop` → `204`, `Continue` →
-///   empty `200`, `Malformed` → `500`), and the response is sent whole with
-///   its `Content-Length`.
+///   [`wafer_block::ErrorCode`] + JSON body, neither body under a status
+///   that allows none, `Drop` → `204`, `Continue` → empty `200`,
+///   `Malformed` → `500`), and the response is sent whole with its
+///   `Content-Length`.
 /// - [`OpenedResponse::Streamed`]: this returns as soon as the producer's
 ///   first chunk is ready, with the status and headers from its leading meta
 ///   and the body passed straight through to hyper. hyper polls the body only

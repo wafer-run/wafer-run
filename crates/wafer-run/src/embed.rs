@@ -13,8 +13,8 @@
 use wafer_block::{
     core_types::MetaEntry,
     http_codec::{
-        classify_response_meta, response_meta_entries, unsendable_response_meta,
-        InvalidResponseMeta, ResponseMetaPart,
+        classify_response_meta, response_meta_entries, status_allows_body,
+        unsendable_response_meta, InvalidResponseMeta, ResponseMetaPart,
     },
     streams::output::{BufferedResponse, TerminalNotResponse},
 };
@@ -55,6 +55,41 @@ fn response_meta_to_json(meta: &[MetaEntry]) -> Result<serde_json::Value, Unsend
     ))
 }
 
+/// The body and the `meta` object a `respond` or `halt` hands its host.
+/// Under a status that allows no body ([`status_allows_body`]) the body is
+/// empty, the bytes left out logged at `warn`, and `meta` holds no
+/// `Content-Type`. `Err` for an unsendable entry (see [`output_to_json`]).
+fn body_and_meta(buf: BufferedResponse) -> Result<(Vec<u8>, serde_json::Value), Unsendable> {
+    let mut entries =
+        response_meta_entries(&buf.meta).map_err(|invalid| Unsendable::new(&buf.meta, invalid))?;
+    // A JSON object holds the last entry of a key, so the last status is the
+    // one the host is given.
+    let status = entries
+        .iter()
+        .rev()
+        .find_map(|entry| match classify_response_meta(entry) {
+            Ok(Some(ResponseMetaPart::Status(status))) => Some(status),
+            _ => None,
+        });
+    let Some(status) = status.filter(|status| !status_allows_body(*status)) else {
+        return Ok((buf.body, entries_to_json(entries)));
+    };
+    if !buf.body.is_empty() {
+        tracing::warn!(
+            status,
+            bytes = buf.body.len(),
+            "embedder boundary: the status allows no body; the response's was dropped"
+        );
+    }
+    entries.retain(|entry| {
+        !matches!(
+            classify_response_meta(entry),
+            Ok(Some(ResponseMetaPart::ContentType(_)))
+        )
+    });
+    Ok((Vec::new(), entries_to_json(entries)))
+}
+
 /// Collect an [`OutputStream`] and encode its terminal as the embedder JSON
 /// wire format: `{"action":"respond|error|drop|halt|continue", ...}`.
 ///
@@ -64,7 +99,7 @@ fn response_meta_to_json(meta: &[MetaEntry]) -> Result<serde_json::Value, Unsend
 /// projection the native HTTP boundary applies to the same terminals — so no
 /// embedder sees a key an HTTP client would not. The keys, all string-valued:
 ///
-/// - `resp.status` — the status code, as a decimal string.
+/// - `resp.status` — the status code, `200` to `599`, as a decimal string.
 /// - `resp.content_type` — the `Content-Type`.
 /// - `resp.header.{name}` — one response header, `{name}` as the block wrote
 ///   it (compare it case-insensitively). Any case of `content-type` is the
@@ -93,6 +128,11 @@ fn response_meta_to_json(meta: &[MetaEntry]) -> Result<serde_json::Value, Unsend
 ///   `body_base64` is present on a `respond`.
 /// - `halt` always uses `body_base64` — Halt may carry non-UTF-8 or empty
 ///   bodies. Carries `meta` like `respond`.
+/// - A `respond` or `halt` whose `resp.status` allows no body (204, 205 and
+///   304, see [`status_allows_body`]) carries an empty one — `"body": ""`,
+///   `"body_base64": ""` — and no `Content-Type` in `meta`, whatever the
+///   block sent. A host that renders an `error` as a body leaves it out
+///   under such a status, as the native HTTP boundary does.
 /// - `error` carries
 ///   `{"error":{"code":"...","message":"...","detail_code":"..."}}`: `code`
 ///   is the coarse [`wafer_block::ErrorCode`], `detail_code` the
@@ -138,8 +178,8 @@ fn encode_terminal(
 ) -> Result<String, Unsendable> {
     Ok(match collected {
         Ok(buf) => {
-            let meta_obj = response_meta_to_json(&buf.meta)?;
-            match String::from_utf8(buf.body) {
+            let (body, meta_obj) = body_and_meta(buf)?;
+            match String::from_utf8(body) {
                 Ok(body_str) => serde_json::json!({
                     "action": "respond",
                     "body": body_str,
@@ -195,11 +235,12 @@ fn encode_terminal(
         }
         Err(TerminalNotResponse::Halt(buf)) => {
             use base64ct::{Base64, Encoding};
-            let body_b64 = Base64::encode_string(&buf.body);
+            let (body, meta_obj) = body_and_meta(buf)?;
+            let body_b64 = Base64::encode_string(&body);
             serde_json::json!({
                 "action": "halt",
                 "body_base64": body_b64,
-                "meta": response_meta_to_json(&buf.meta)?,
+                "meta": meta_obj,
             })
             .to_string()
         }

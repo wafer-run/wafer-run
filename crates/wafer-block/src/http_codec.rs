@@ -20,12 +20,13 @@
 //! 4. [`error_code_to_http_status`], [`resolve_status`],
 //!    [`resolve_error_status`] — status resolution: explicit
 //!    [`META_RESP_STATUS`] override wins, then error-code-derived, then the
-//!    caller's default.
+//!    caller's default. [`status_allows_body`] — whether a response with
+//!    that status has a body.
 //! 5. [`open_response`] — the streaming decision ([`declares_streaming`]):
-//!    a response whose leading meta declares it streams is opened as a
-//!    [`StreamedHttpResponse`] (status and headers now, the body as a
-//!    [`StreamedBody`] as the producer sends it); any other is handed back
-//!    for buffering.
+//!    a response whose leading meta declares it streams, under a status that
+//!    allows a body, is opened as a [`StreamedHttpResponse`] (status and
+//!    headers now, the body as a [`StreamedBody`] as the producer sends it);
+//!    any other is handed back for buffering.
 //! 6. [`collect_http_response`] / [`terminal_to_http_response`] /
 //!    [`buffered_to_http_response`] / [`error_to_http_response`] — buffered
 //!    terminal-event mapping from an [`OutputStream`] to a transport-neutral
@@ -86,7 +87,8 @@ pub const META_HTTP_HEADER_PREFIX: &str = "http.header.";
 /// to [`META_REQ_QUERY_PREFIX`]`{name}`).
 pub const META_HTTP_QUERY_PREFIX: &str = "http.query.";
 
-/// Default response `Content-Type` applied when a response carries no
+/// Default response `Content-Type` applied when a response whose status
+/// allows a body ([`status_allows_body`]) carries no
 /// [`META_RESP_CONTENT_TYPE`] entry.
 pub const DEFAULT_RESPONSE_CONTENT_TYPE: &str = "application/json";
 
@@ -270,7 +272,8 @@ where
 /// header/status type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResponseMetaPart<'a> {
-    /// [`META_RESP_STATUS`] with a valid HTTP status code (`100..=999`).
+    /// [`META_RESP_STATUS`] with a status a response can be sent with
+    /// (`200..=599`).
     Status(u16),
     /// [`META_RESP_HEADER_PREFIX`]`{name}` — a response header. `name` is a
     /// valid field name and `value` a valid field value (see
@@ -366,6 +369,17 @@ fn is_field_value(value: &str) -> bool {
         .all(|b| b == b'\t' || (b' '..=b'~').contains(&b))
 }
 
+/// The status of a [`META_RESP_STATUS`] value, when it is one every
+/// transport can send: an integer in `200..=599`, the range a browser's and
+/// a Worker's `Response` takes. A `1xx` is an interim response, never the
+/// final one a block answers with, and HTTP has no class from `600` on.
+fn sendable_status(value: &str) -> Option<u16> {
+    value
+        .parse::<u16>()
+        .ok()
+        .filter(|status| (200..=599).contains(status))
+}
+
 /// Classify a single meta entry as a response part.
 ///
 /// - `Ok(None)`: the key is not response-relevant (including all legacy
@@ -373,7 +387,7 @@ fn is_field_value(value: &str) -> bool {
 /// - `Ok(Some(part))`: a part every transport can emit.
 /// - `Err`: a response key whose entry cannot go on the wire:
 ///   [`InvalidResponseMetaKind::Unsendable`] for a [`META_RESP_STATUS`] that
-///   is not an integer in `100..=999`, a header name that is not an RFC 9110
+///   is not an integer in `200..=599`, a header name that is not an RFC 9110
 ///   token, or a header, cookie or content-type value holding anything but
 ///   visible ASCII, space and tab; [`InvalidResponseMetaKind::TransportOwned`]
 ///   for a [`TRANSPORT_OWNED_RESPONSE_HEADERS`] name.
@@ -396,12 +410,9 @@ pub fn classify_response_meta(
         kind: InvalidResponseMetaKind::Unsendable,
     };
     if k == META_RESP_STATUS {
-        return v
-            .parse::<u16>()
-            .ok()
-            .filter(|code| (100..=999).contains(code))
-            .map(|code| Some(ResponseMetaPart::Status(code)))
-            .ok_or_else(|| invalid("status is not an integer in 100..=999"));
+        return sendable_status(v)
+            .map(|status| Some(ResponseMetaPart::Status(status)))
+            .ok_or_else(|| invalid("status is not an integer in 200..=599"));
     }
     let part = if k.starts_with(META_RESP_COOKIE_PREFIX) {
         // The key suffix identifies the cookie (see `cookie_meta_key`);
@@ -695,13 +706,12 @@ pub fn error_code_to_http_status(code: &ErrorCode) -> u16 {
 }
 
 /// Resolve the response status from meta: an explicit, valid
-/// [`META_RESP_STATUS`] override wins, otherwise `default`. Non-numeric or
-/// out-of-range (`< 100`, `> 999`) overrides are ignored here; rendering the
-/// response ([`response_meta_parts`]) refuses them as unsendable.
+/// [`META_RESP_STATUS`] override wins, otherwise `default`. An override that
+/// is not an integer in `200..=599` is ignored here; rendering the response
+/// ([`response_meta_parts`]) refuses it as unsendable.
 pub fn resolve_status(meta: &[MetaEntry], default: u16) -> u16 {
     MetaGet::get(meta, META_RESP_STATUS)
-        .and_then(|code| code.parse::<u16>().ok())
-        .filter(|code| (100..=999).contains(code))
+        .and_then(sendable_status)
         .unwrap_or(default)
 }
 
@@ -710,6 +720,18 @@ pub fn resolve_status(meta: &[MetaEntry], default: u16) -> u16 {
 /// error's [`ErrorCode`] via [`error_code_to_http_status`].
 pub fn resolve_error_status(err: &WaferError) -> u16 {
     resolve_status(&err.meta, error_code_to_http_status(&err.code))
+}
+
+/// Whether a response with `status` can have a body. Of the statuses a
+/// response is sent with (`200..=599`), `204 No Content`, `205 Reset Content`
+/// and `304 Not Modified` have none (RFC 9110 §15.3.5, §15.3.6, §15.4.5).
+///
+/// The codec renders such a response without the body a block sent with it
+/// and without a `Content-Type`. An adapter whose platform tells an empty
+/// body from none still has to ask, and pass none: the Fetch standard's
+/// `Response` constructor refuses even an empty body under these statuses.
+pub fn status_allows_body(status: u16) -> bool {
+    !matches!(status, 204 | 205 | 304)
 }
 
 // ---------------------------------------------------------------------------
@@ -723,21 +745,51 @@ pub fn resolve_error_status(err: &WaferError) -> u16 {
 /// repeat a name — `Set-Cookie` in particular), write the body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpResponseParts {
-    /// HTTP status code.
+    /// HTTP status code, in `200..=599`.
     pub status: u16,
     /// Header pairs in application order, `Set-Cookie` and `Content-Type`
     /// included.
     pub headers: Vec<(String, String)>,
-    /// Response body bytes.
+    /// Response body bytes. Empty, with no `Content-Type` in `headers`, when
+    /// `status` allows no body ([`status_allows_body`]).
     pub body: Vec<u8>,
+}
+
+/// The parts of a response a block sent with `status`, `headers` and `body`.
+/// Under a status that allows no body ([`status_allows_body`]) the
+/// `Content-Type` and the body are left out, the body's bytes logged at
+/// `warn`; every other header and cookie is kept.
+fn response_parts(
+    status: u16,
+    mut headers: Vec<(String, String)>,
+    mut body: Vec<u8>,
+) -> HttpResponseParts {
+    if !status_allows_body(status) {
+        headers.retain(|(name, _)| name != "Content-Type");
+        if !body.is_empty() {
+            tracing::warn!(
+                status,
+                bytes = body.len(),
+                "HTTP boundary: the status allows no body; the response's was dropped"
+            );
+            body = Vec::new();
+        }
+    }
+    HttpResponseParts {
+        status,
+        headers,
+        body,
+    }
 }
 
 /// Map a successful (or halted) [`BufferedResponse`] to response parts:
 /// status from [`resolve_status`] (default `200`), headers from
 /// [`response_meta_parts`] (one per case-insensitive name, the later part
 /// winning; every `Set-Cookie`), defaulting `Content-Type` to
-/// [`DEFAULT_RESPONSE_CONTENT_TYPE`] when meta carries none. Meta holding an
-/// unsendable entry yields [`unsendable_response`] instead.
+/// [`DEFAULT_RESPONSE_CONTENT_TYPE`] when meta carries none. A status that
+/// allows no body ([`status_allows_body`]) is sent without the body and
+/// without a `Content-Type`. Meta holding an unsendable entry yields
+/// [`unsendable_response`] instead.
 ///
 /// This is the **single** Ok/Halt code path: at the HTTP boundary a `Halt`
 /// terminal serves its body+meta exactly like `Complete` (the halt signal
@@ -754,11 +806,7 @@ pub fn buffered_to_http_response(buf: BufferedResponse) -> HttpResponseParts {
             DEFAULT_RESPONSE_CONTENT_TYPE.to_string(),
         ));
     }
-    HttpResponseParts {
-        status,
-        headers,
-        body: buf.body,
-    }
+    response_parts(status, headers, buf.body)
 }
 
 /// Map a [`WaferError`] terminal to [`HttpResponseParts`].
@@ -769,10 +817,11 @@ pub fn buffered_to_http_response(buf: BufferedResponse) -> HttpResponseParts {
 /// `Content-Type: application/json` (the body **is** JSON, so any
 /// `resp.content_type` on the error meta is superseded). `code` is the
 /// application-level code set via [`WaferError::with_detail_code`] and is
-/// omitted when none was attached. Meta holding an unsendable entry yields
-/// [`unsendable_response`] instead. Adapters that cannot hand the codec an
-/// [`OutputStream`] call this directly so every transport emits the same
-/// error body.
+/// omitted when none was attached. A status that allows no body
+/// ([`status_allows_body`]) is sent without the JSON and its `Content-Type`.
+/// Meta holding an unsendable entry yields [`unsendable_response`] instead.
+/// Adapters that cannot hand the codec an [`OutputStream`] call this
+/// directly so every transport emits the same error body.
 pub fn error_to_http_response(err: &WaferError) -> HttpResponseParts {
     let mut headers = match non_content_type_headers_from_meta(&err.meta) {
         Ok(headers) => headers,
@@ -790,11 +839,7 @@ pub fn error_to_http_response(err: &WaferError) -> HttpResponseParts {
     if let Some(detail) = err.detail_code() {
         body["code"] = serde_json::Value::String(detail.to_string());
     }
-    HttpResponseParts {
-        status,
-        headers,
-        body: body.to_string().into_bytes(),
-    }
+    response_parts(status, headers, body.to_string().into_bytes())
 }
 
 /// Collect a WAFER [`OutputStream`] and map its terminal event to a
@@ -820,6 +865,9 @@ pub async fn collect_http_response(output: OutputStream) -> HttpResponseParts {
 ///   [`buffered_to_http_response`] (status override or `200`, meta headers,
 ///   default `Content-Type: application/json`).
 /// - `Error(WaferError)` → [`error_to_http_response`].
+/// - `Complete`, `Halt` or `Error` with a status that allows no body
+///   ([`status_allows_body`]) → that status, empty body, the meta's headers
+///   and cookies, no `Content-Type`.
 /// - `Drop` → `204 No Content`, empty body, the headers and cookies of the
 ///   drop's meta (no `Content-Type`: there is no body; a `resp.status` on
 ///   the meta is ignored — a drop is a 204).
@@ -980,7 +1028,9 @@ pub fn has_stream_marker(leading_meta: &[MetaEntry]) -> bool {
 /// [`is_streaming_content_type`] matches. The content type read is the last
 /// one in the meta — the one the response would carry — whatever the other
 /// entries hold: a declaration whose meta cannot be sent still declares, and
-/// [`open_response`] answers it with the 500 at once.
+/// [`open_response`] answers it with the 500 at once. So does one whose
+/// status allows no body ([`status_allows_body`]), which [`open_response`]
+/// answers without the body.
 ///
 /// A buffered response ([`OutputStream::respond_with_meta`]) carries its meta
 /// on the trailing `Complete`, so it has no leading meta and never matches.
@@ -998,9 +1048,12 @@ pub enum OpenedResponse {
     /// [`terminal_to_http_response`] over a collection of the caller's own)
     /// renders it. The stream is the one [`open_response`] was given, its
     /// leading meta put back, so it collects to exactly what the original
-    /// would have — or, when the leading meta of a response that declared
-    /// streaming cannot be sent, an error stream that renders as
-    /// [`unsendable_response`] (the producer is cancelled).
+    /// would have. In two cases a response that declared streaming and began
+    /// its body is answered without that body instead, and its producer is
+    /// cancelled: when its leading meta cannot be sent, by an error stream
+    /// that renders as [`unsendable_response`]; when its status allows no
+    /// body ([`status_allows_body`]), by a complete response of that meta
+    /// alone.
     Buffered(OutputStream),
 }
 
@@ -1024,6 +1077,7 @@ impl std::fmt::Debug for OpenedResponse {
 #[derive(Debug)]
 pub struct StreamedHttpResponse {
     /// HTTP status code: the leading meta's [`META_RESP_STATUS`], or `200`.
+    /// Always one that allows a body ([`status_allows_body`]).
     pub status: u16,
     /// Header pairs in application order, rendered from the leading meta as a
     /// buffered response's are, with `Content-Type` defaulting to
@@ -1174,8 +1228,9 @@ impl Stream for StreamedBody {
 ///
 /// Reads the stream's leading meta ([`OutputStream::take_leading_meta`]). The
 /// response is [`OpenedResponse::Streamed`] when that meta
-/// [`declares_streaming`] and the next event is a body `Chunk` — the head is
-/// committed only once the producer has its first bytes:
+/// [`declares_streaming`] under a status that allows a body
+/// ([`status_allows_body`]) and the next event is a body `Chunk` — the head
+/// is committed only once the producer has its first bytes:
 /// - `status`: [`resolve_status`] over the leading meta, default `200`;
 /// - `headers`: rendered as a buffered response's are, `Content-Type`
 ///   defaulting to [`DEFAULT_STREAMED_CONTENT_TYPE`];
@@ -1188,6 +1243,12 @@ impl Stream for StreamedBody {
 /// meta), or a declaration followed by a terminal before any body (an empty
 /// stream renders as the short buffered response it is).
 ///
+/// A streaming declaration under a status that allows no body, whose
+/// producer begins one, is answered at once and without it, as
+/// [`OpenedResponse::Buffered`] of the leading meta alone; the producer's
+/// stream, which may never end, is dropped (logged at `warn`), which cancels
+/// it.
+///
 /// A streaming declaration whose leading meta holds an entry no transport can
 /// send — or a [`META_RESP_CONTENT_LENGTH`] that is not a decimal `u64` — is
 /// answered before any header goes out, as [`OpenedResponse::Buffered`] of an
@@ -1198,6 +1259,15 @@ pub async fn open_response(mut output: OutputStream) -> OpenedResponse {
     if !declares_streaming(&meta) || !matches!(output.peek().await, Some(StreamEvent::Chunk(_))) {
         output.prepend(meta.into_iter().map(StreamEvent::Meta));
         return OpenedResponse::Buffered(output);
+    }
+    let status = resolve_status(&meta, 200);
+    if !status_allows_body(status) {
+        tracing::warn!(
+            status,
+            "HTTP boundary: the status allows no body; the streamed one was dropped and its \
+             producer cancelled"
+        );
+        return OpenedResponse::Buffered(OutputStream::respond_with_meta(Vec::new(), meta));
     }
     let head = headers_from_meta(&meta).and_then(|headers| Ok((headers, content_length(&meta)?)));
     let (mut headers, content_length) = match head {
@@ -1223,7 +1293,7 @@ pub async fn open_response(mut output: OutputStream) -> OpenedResponse {
         ));
     }
     OpenedResponse::Streamed(StreamedHttpResponse {
-        status: resolve_status(&meta, 200),
+        status,
         headers,
         content_length,
         body: StreamedBody {
@@ -1649,7 +1719,9 @@ mod tests {
 
     #[test]
     fn invalid_status_values_are_ignored() {
-        for bad in ["", "abc", "42", "1000", "-1", "200.0"] {
+        for bad in [
+            "", "abc", "42", "150", "199", "600", "700", "999", "1000", "-1", "200.0",
+        ] {
             assert!(
                 classify_response_meta(&entry(META_RESP_STATUS, bad)).is_err(),
                 "status value {bad:?} must be refused"
@@ -2118,6 +2190,78 @@ mod tests {
         assert_eq!(ct(&parts), vec![DEFAULT_RESPONSE_CONTENT_TYPE]);
     }
 
+    /// `classify_response_meta` and `resolve_status` take the same statuses:
+    /// each one from 200 to 599, and no other.
+    #[test]
+    fn the_statuses_taken_are_200_to_599() {
+        for status in 0..=1000 {
+            let meta = [entry(META_RESP_STATUS, &status.to_string())];
+            let taken = (200..=599).contains(&status);
+            assert_eq!(
+                classify_response_meta(&meta[0]).ok().flatten(),
+                taken.then_some(ResponseMetaPart::Status(status))
+            );
+            assert_eq!(
+                resolve_status(&meta, 1001),
+                if taken { status } else { 1001 }
+            );
+        }
+    }
+
+    #[test]
+    fn only_204_205_and_304_allow_no_body() {
+        let without_a_body: Vec<u16> = (200..=599)
+            .filter(|status| !status_allows_body(*status))
+            .collect();
+        assert_eq!(without_a_body, [204, 205, 304]);
+    }
+
+    /// 204, 205 and 304 go out with the terminal's headers and cookies and
+    /// neither its body nor a `Content-Type`, from a `Complete` and a `Halt`.
+    #[tokio::test]
+    async fn a_status_without_a_body_is_sent_without_one() {
+        for status in ["204", "205", "304"] {
+            let meta = vec![
+                entry(META_RESP_STATUS, status),
+                entry(META_RESP_CONTENT_TYPE, "text/plain"),
+                entry("resp.header.ETag", "\"v1\""),
+                entry("resp.header.Cache-Control", "max-age=60"),
+                entry("resp.set_cookie.a", "a=1"),
+            ];
+            for output in [
+                OutputStream::respond_with_meta(b"dropped".to_vec(), meta.clone()),
+                OutputStream::halt(b"dropped".to_vec(), meta),
+            ] {
+                let parts = collect_http_response(output).await;
+                assert_eq!(parts.status.to_string(), status);
+                assert!(parts.body.is_empty(), "{status}: {parts:?}");
+                assert_eq!(header(&parts.headers, "content-type"), None);
+                assert_eq!(header(&parts.headers, "etag"), Some("\"v1\""));
+                assert_eq!(header(&parts.headers, "cache-control"), Some("max-age=60"));
+                assert_eq!(header(&parts.headers, "set-cookie"), Some("a=1"));
+            }
+        }
+    }
+
+    /// An error whose meta names a status without a body is sent as that
+    /// status, with its headers and without the JSON error body.
+    #[tokio::test]
+    async fn an_error_with_a_status_without_a_body_is_sent_without_one() {
+        let mut err = WaferError::new(ErrorCode::FailedPrecondition, "unchanged");
+        err.meta = vec![
+            entry(META_RESP_STATUS, "304"),
+            entry("resp.header.ETag", "\"v1\""),
+        ];
+        assert_eq!(
+            collect_http_response(OutputStream::error(err)).await,
+            HttpResponseParts {
+                status: 304,
+                headers: vec![("ETag".to_string(), "\"v1\"".to_string())],
+                body: Vec::new(),
+            }
+        );
+    }
+
     #[tokio::test]
     async fn drop_maps_to_204_no_content() {
         let parts = collect_http_response(OutputStream::drop_request()).await;
@@ -2540,6 +2684,24 @@ mod tests {
                     StreamEvent::Meta(entry(META_RESP_STATUS, "202")),
                 ])
             }),
+            // A status without a body: the terminal still decides, by its
+            // error or by the headers it adds.
+            Box::new(|| {
+                events_stream(vec![
+                    StreamEvent::Meta(marker()),
+                    StreamEvent::Meta(entry(META_RESP_STATUS, "204")),
+                    StreamEvent::Error(Box::new(WaferError::new(ErrorCode::NotFound, "gone"))),
+                ])
+            }),
+            Box::new(|| {
+                events_stream(vec![
+                    StreamEvent::Meta(marker()),
+                    StreamEvent::Meta(entry(META_RESP_STATUS, "304")),
+                    StreamEvent::Complete {
+                        meta: vec![entry("resp.header.ETag", "\"v1\"")],
+                    },
+                ])
+            }),
         ];
         for make in cases {
             let opened = buffered(open_response(make()).await);
@@ -2548,6 +2710,35 @@ mod tests {
                 collect_http_response(make()).await
             );
         }
+    }
+
+    /// A stream declared under a status without a body is answered at its
+    /// head, without the body its producer started, and the producer is
+    /// cancelled.
+    #[tokio::test]
+    async fn a_status_without_a_body_is_never_streamed() {
+        let (stream, sink, cancel) = OutputStream::new_streaming();
+        sink.send_meta(entry(META_RESP_STATUS, "204"))
+            .await
+            .unwrap();
+        sink.send_meta(sse_meta()).await.unwrap();
+        sink.send_meta(entry("resp.header.X-Frame-Options", "DENY"))
+            .await
+            .unwrap();
+        sink.send_chunk(b"data: one\n\n".to_vec()).await.unwrap();
+        // `sink` stays alive and never sends a terminal: the producer of an
+        // open-ended stream.
+        let parts = collect_http_response(buffered(open_live(stream).await)).await;
+        assert_eq!(
+            parts,
+            HttpResponseParts {
+                status: 204,
+                headers: vec![("X-Frame-Options".to_string(), "DENY".to_string())],
+                body: Vec::new(),
+            }
+        );
+        assert!(cancel.is_cancelled());
+        drop(sink);
     }
 
     /// Leading meta no transport can send fails closed before the head, with
