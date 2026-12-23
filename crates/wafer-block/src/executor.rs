@@ -2,7 +2,11 @@
 
 use std::borrow::Cow;
 
-use crate::{meta::META_REQ_PARAM_PREFIX, Message};
+use crate::{
+    http_codec::{canonical_segment, canonical_segments},
+    meta::META_REQ_PARAM_PREFIX,
+    Message,
+};
 
 /// Match a message kind pattern against a message kind.
 pub fn matches_pattern(pattern: &str, message_kind: &str) -> bool {
@@ -62,7 +66,7 @@ pub fn extract_path_vars(pattern: &str, path: &str, msg: &mut Message) {
         if i >= path_parts.len() {
             break;
         }
-        if pp.starts_with('{') && pp.ends_with('}') {
+        if is_placeholder(pp) {
             let var_name = &pp[1..pp.len() - 1];
             msg.set_meta(
                 format!("{META_REQ_PARAM_PREFIX}{var_name}"),
@@ -72,12 +76,40 @@ pub fn extract_path_vars(pattern: &str, path: &str, msg: &mut Message) {
     }
 }
 
+/// Whether a pattern segment is a `{name}` placeholder: the whole segment,
+/// never a part of it.
+fn is_placeholder(segment: &str) -> bool {
+    segment.starts_with('{') && segment.ends_with('}')
+}
+
+/// A route pattern in the one spelling request paths have
+/// ([`canonical_path`](crate::http_codec::canonical_path)), ready for
+/// [`match_path`]: `/my files/**` becomes `/my%20files/**`.
+///
+/// `{name}` segments stay as they are. A pattern ending in `/**` has none:
+/// [`match_path`] reads its braces as text, so they are written as text is,
+/// `%7B` and `%7D`.
+pub fn canonical_pattern(pattern: &str) -> String {
+    let has_placeholders = !pattern.ends_with("/**");
+    canonical_segments(pattern, |segment| {
+        if has_placeholders && is_placeholder(segment) {
+            segment.to_string()
+        } else {
+            canonical_segment(segment)
+        }
+    })
+}
+
 /// Match a request path against a route pattern.
 ///
 /// A pattern is an exact path, a path ending in `/**` (the prefix itself or
 /// anything below it), or a `/`-separated template whose `{name}` segments
 /// each match exactly one non-empty path segment: `/users/{id}` matches
 /// `/users/42` but not `/users/`.
+///
+/// Both are compared as they are written, so a pattern that may be written
+/// in another spelling than request paths have goes through
+/// [`canonical_pattern`] first.
 pub fn match_path(pattern: &str, path: &str) -> bool {
     if pattern == path {
         return true;
@@ -98,7 +130,7 @@ pub fn match_path(pattern: &str, path: &str) -> bool {
     }
 
     for (pp, actual) in pattern_parts.iter().zip(path_parts.iter()) {
-        if pp.starts_with('{') && pp.ends_with('}') {
+        if is_placeholder(pp) {
             if actual.is_empty() {
                 return false;
             }
@@ -171,6 +203,26 @@ mod tests {
         assert!(match_path("/static/**", "/static"));
         assert!(match_path("/static/**", "/static/a/b"));
         assert!(!match_path("/static/**", "/staticfoo"));
+    }
+
+    #[test]
+    fn canonical_pattern_rewrites_the_text_and_keeps_the_placeholders() {
+        for (written, canonical) in [
+            ("/my files/**", "/my%20files/**"),
+            ("/priv%c3%a9/**", "/priv%C3%A9/**"),
+            ("/%40me", "/@me"),
+            ("/docs//a/", "/docs/a/"),
+            ("//docs//**", "/docs/**"),
+            ("/**", "/**"),
+            ("*", "*"),
+            ("/users/{id}", "/users/{id}"),
+            ("/a b/{user id}/{rest...}", "/a%20b/{user id}/{rest...}"),
+            // `match_path` reads these braces as text.
+            ("/v{n}/items", "/v%7Bn%7D/items"),
+            ("/a/{x}/**", "/a/%7Bx%7D/**"),
+        ] {
+            assert_eq!(canonical_pattern(written), canonical, "{written}");
+        }
     }
 
     #[test]

@@ -202,9 +202,11 @@ pub enum RuntimeError {
     // ── Endpoint routes (seal-time) ─────────────────────────────────────
     /// Two or more endpoints declare the same method on the same route.
     ///
-    /// Routes are compared by [`crate::executor::route_shape`], so
-    /// `GET /items/{id}` and `GET /items/{item_id}` are one route: every
-    /// request one matches, the other matches too. Only one handler can
+    /// Routes are compared in the one spelling request paths have
+    /// ([`crate::canonical_pattern`]) and by
+    /// [`crate::executor::route_shape`], so `GET /items/{id}` and
+    /// `GET /items/{item_id}` are one route: every request one matches, the
+    /// other matches too. Only one handler can
     /// answer such a request, and the discovery documents
     /// (`wafer_core::discovery::generate_openapi`) key operations by method
     /// and path, so the claimants would also describe one operation twice.
@@ -405,7 +407,8 @@ pub struct AgentToolClaimant {
 pub struct DuplicateEndpointRouteError {
     /// HTTP method every claimant declares.
     pub method: crate::types::HttpMethod,
-    /// The shared route, as [`crate::executor::route_shape`] renders it.
+    /// The shared route in its one spelling, as
+    /// [`crate::executor::route_shape`] renders it.
     pub route: String,
     /// Every endpoint declaring it, sorted by block then path so the rendered
     /// message is stable across boots (the block registry is a `HashMap`).

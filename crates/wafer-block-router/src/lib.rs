@@ -10,6 +10,12 @@
 //! [`Context::call_block`]; captured path variables are stamped onto the
 //! message as `req.param.*` meta. Misses return [`ErrorCode::NotFound`].
 //!
+//! A pattern may be written in any spelling: it is put into the one spelling
+//! request paths have ([`http_codec::canonical_path`]), so `/my files/**` and
+//! `/my%20files/**` are the same route, and it matches every way to write a
+//! path under it. A captured variable is a segment of that path, so still
+//! percent-encoded: `a%2Fb` is one value.
+//!
 //! Registered link-time as `wafer-run/router` via
 //! [`wafer_block::register_static_block!`]; consumers don't construct
 //! the block type directly.
@@ -31,8 +37,12 @@ fn normalize_action(s: &str) -> String {
 /// A single route entry parsed from block config.
 #[derive(Debug)]
 pub struct Route {
-    /// Path pattern for the route.
+    /// Path pattern in the one spelling request paths have
+    /// ([`canonical_pattern`]). Used by the matcher.
     pub path: String,
+    /// Path pattern as the operator wrote it in config. Used, like
+    /// [`Self::raw_actions`], by diagnostic renderers.
+    pub raw_path: String,
     /// Normalized action strings (HTTP methods mapped to action names).
     /// Used by the matcher.
     pub actions: Vec<String>,
@@ -110,7 +120,7 @@ fn parse_route(entry: &serde_json::Value) -> Result<Route, String> {
         Some(s) if !s.is_empty() => Ok(s.to_string()),
         _ => Err(format!("`{key}` must be a non-empty string in {entry}")),
     };
-    let path = required("path")?;
+    let raw_path = required("path")?;
     let block = required("block")?;
     let raw_actions = match (entry.get("actions"), entry.get("methods")) {
         (Some(_), Some(_)) => {
@@ -130,7 +140,8 @@ fn parse_route(entry: &serde_json::Value) -> Result<Route, String> {
     };
     let actions = raw_actions.iter().map(|a| normalize_action(a)).collect();
     Ok(Route {
-        path,
+        path: canonical_pattern(&raw_path),
+        raw_path,
         actions,
         raw_actions,
         block,
@@ -238,7 +249,7 @@ impl Block for RouterBlock {
             .into_iter()
             .map(|route| BlockConfigRef {
                 target: route.block,
-                location: format!("route {}", route.path),
+                location: format!("route {}", route.raw_path),
                 detail: if route.raw_actions.is_empty() {
                     None
                 } else {
@@ -351,6 +362,42 @@ mod tests {
         assert!(
             refs[2].detail.is_none(),
             "expected None detail when no actions/methods"
+        );
+    }
+
+    /// Patterns are matched in the one spelling request paths have, and shown
+    /// in diagnostics as the operator wrote them.
+    #[test]
+    fn route_patterns_are_matched_in_one_spelling_and_shown_as_written() {
+        use serde_json::json;
+        use wafer_block::Block;
+
+        let written = [
+            "/my files/**",
+            "/priv%c3%a9/**",
+            "/%40admin/{user id}/tags",
+            "/users/{id}",
+        ];
+        let cfg = json!({
+            "routes": written.map(|path| json!({"path": path, "block": "org/a"}))
+        });
+        let routes = super::parse_routes(&cfg).expect("well-formed routes");
+        assert_eq!(
+            routes.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
+            [
+                "/my%20files/**",
+                "/priv%C3%A9/**",
+                "/@admin/{user id}/tags",
+                "/users/{id}",
+            ]
+        );
+        assert_eq!(
+            super::RouterBlock::new()
+                .collect_block_refs(&cfg)
+                .into_iter()
+                .map(|r| r.location)
+                .collect::<Vec<_>>(),
+            written.map(|path| format!("route {path}"))
         );
     }
 

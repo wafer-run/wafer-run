@@ -17,6 +17,11 @@
 //!   result's meta, a `Continue` message handed to the next flow step, and
 //!   the message of a nested `call_block`.
 //!
+//! Every entry that is neither a sensitive header nor in `auth.*` (below)
+//! crosses unchanged in both directions. The path and query keys are such
+//! entries: `req.resource` and `http.path` hold the path the routes match,
+//! `http.raw_path` and `http.raw_query` the path and the query as received.
+//!
 //! The host also owns two things the guest can neither forge nor remove: the
 //! authenticated identity in the `auth.*` namespace, and — on a `Continue`
 //! message — the inbound value of every sensitive header the guest may not

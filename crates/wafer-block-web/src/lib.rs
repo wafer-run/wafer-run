@@ -55,6 +55,11 @@ enum CacheMode {
 /// segment of the path is percent-decoded once, so `/My%20Photo.png` serves
 /// `My Photo.png`.
 ///
+/// A page answers at its clean address too: `about.html` at `/about`,
+/// `docs/index.html` at `/docs`. An exact router entry covers one address,
+/// so an entry that is to cover files names their folder with `/**`:
+/// `/members/**` covers every address of every file in `members/`.
+///
 /// Configure via `add_block_config("wafer-run/web", json!({...}))`:
 ///   - `web_root`: storage folder, relative to this block's own
 ///     `wafer-run/web/` storage namespace (default: "public", i.e.
@@ -89,16 +94,19 @@ impl WebBlock {
     async fn serve_file(ctx: &dyn Context, msg: &Message, config: &WebConfig) -> OutputStream {
         // The prefix is a whole number of path segments: `/docs` serves
         // `/docs` and `/docs/...`, and nothing else — not `/docsecret.txt`,
-        // and not a path outside the prefix at all. It is compared as the URL
-        // spells it; what follows it names the file, and is decoded.
-        let Some(mut req_path) =
-            strip_web_prefix(msg.path(), &config.prefix).and_then(|rest| decode_path(&rest))
-        else {
-            return OutputStream::error(WaferError {
-                code: ErrorCode::NotFound,
-                message: "Not found".to_string(),
-                meta: vec![],
-            });
+        // and not a path outside the prefix at all.
+        let Some(rest) = strip_web_prefix(msg.path(), &config.prefix) else {
+            return err_not_found("Not found");
+        };
+
+        // What follows it names the file. A path that names none is answered
+        // like a file that is not there.
+        let Some(mut req_path) = decode_path(&rest) else {
+            return if config.spa && !has_dotfile(&rest) {
+                serve_index_spa(ctx, config).await
+            } else {
+                err_not_found("Not found")
+            };
         };
 
         // Default to index
@@ -106,19 +114,12 @@ impl WebBlock {
             req_path = format!("/{}", config.index_file);
         }
 
-        // Clean path to prevent traversal
+        // A path an HTTP adapter wrote has no `.` or `..` left to resolve; one
+        // in a message from elsewhere may.
         let clean = clean_path(&req_path);
 
-        // Block dotfiles (except .well-known for ACME, OAuth, etc.)
-        if clean
-            .split('/')
-            .any(|seg| seg.starts_with('.') && seg.len() > 1 && seg != ".well-known")
-        {
-            return OutputStream::error(WaferError {
-                code: ErrorCode::NotFound,
-                message: "Not found".to_string(),
-                meta: vec![],
-            });
+        if has_dotfile(&clean) {
+            return err_not_found("Not found");
         }
 
         // Storage key: strip leading slash. A cleaned path that collapsed to
@@ -232,8 +233,9 @@ fn strip_web_prefix(path: &str, prefix: &str) -> Option<String> {
 }
 
 /// Normalise the `web_prefix` config: empty (or `/`) is no prefix, anything
-/// else must start with `/` and loses a trailing `/`, so it is compared as
-/// whole segments by [`strip_web_prefix`].
+/// else must start with `/`, is put into the one spelling request paths have
+/// ([`http_codec::canonical_path`]) and loses a trailing `/`, so it is
+/// compared as whole segments by [`strip_web_prefix`].
 fn normalize_web_prefix(prefix: &str) -> Result<String, WaferError> {
     if prefix.is_empty() {
         return Ok(String::new());
@@ -245,7 +247,9 @@ fn normalize_web_prefix(prefix: &str) -> Result<String, WaferError> {
             meta: vec![],
         });
     }
-    Ok(prefix.trim_end_matches('/').to_string())
+    Ok(http_codec::canonical_path(prefix)
+        .trim_end_matches('/')
+        .to_string())
 }
 
 /// The file path that `path`, part of a URL, spells: each `/`-separated
@@ -263,6 +267,13 @@ fn decode_path(path: &str) -> Option<String> {
         names.push(name);
     }
     Some(names.join("/"))
+}
+
+/// Whether a segment of `path` is a dotfile's name, `.well-known` (ACME,
+/// OAuth, etc.) excepted.
+fn has_dotfile(path: &str) -> bool {
+    path.split('/')
+        .any(|seg| seg.starts_with('.') && seg.len() > 1 && seg != ".well-known")
 }
 
 fn clean_path(p: &str) -> String {
@@ -920,44 +931,45 @@ mod tests {
         );
     }
 
-    /// A path that spells no name the block serves is `NotFound` without
-    /// asking storage, not even for the SPA index: a dotfile, a separator or
-    /// a control character inside a segment, bytes that are not UTF-8.
+    /// A path that names no file (a separator or a control character inside a
+    /// segment, bytes that are not UTF-8) is answered like a file that is not
+    /// there: the index in SPA mode, else `NotFound`. A dotfile is `NotFound`
+    /// in both.
     #[tokio::test]
-    async fn a_path_that_decodes_to_no_served_name_is_not_found() {
-        let paths = [
-            "/%2Egit/config",
-            "/a%2Fb",
-            "/a%5Cb",
-            "/a%00b",
-            "/a%0Ab",
-            "/%FF",
-        ];
-        for config in ["{}", r#"{"web_spa":true}"#] {
+    async fn a_path_that_names_no_file_is_answered_like_a_missing_file() {
+        let no_file = ["/a%2Fb", "/a%5Cb", "/a%00b", "/a%0Ab", "/%FF"];
+        let dotfile = ["/%2Egit/config", "/.git%2Fconfig", "/.git/a%2Fb"];
+        let not_found = (Err(ErrorCode::NotFound), vec![]);
+        let index = (
+            Ok(b"file contents".to_vec()),
+            vec!["index.html".to_string()],
+        );
+        for (config, missing) in [("{}", &not_found), (r#"{"web_spa":true}"#, &index)] {
             let block = init_with(config.as_bytes()).await;
-            let mut answers = Vec::new();
-            for path in paths {
+            let rows = no_file
+                .map(|path| (path, missing))
+                .into_iter()
+                .chain(dotfile.map(|path| (path, &not_found)));
+            for (path, expected) in rows {
                 let ctx = ScriptedStorageCtx::new(vec![Ok(())]);
                 let answer = get(&block, path, &ctx).await.map_err(|e| e.code);
-                answers.push((path, answer, ctx.calls()));
+                assert_eq!(&(answer, ctx.calls()), expected, "{config} {path}");
             }
-            assert_eq!(
-                answers,
-                paths.map(|path| (path, Err(ErrorCode::NotFound), vec![])),
-                "{config}",
-            );
         }
     }
 
-    /// `web_prefix` is part of the URL, so it is compared as the URL spells
-    /// it; only what follows it names a file and is decoded.
+    /// `web_prefix` is part of a request path, so it is compared in the one
+    /// spelling request paths have, however the config writes it.
     #[tokio::test]
-    async fn web_prefix_is_compared_before_decoding() {
-        let block = init_with(br#"{"web_prefix":"/my%20docs"}"#).await;
-        let ctx = ScriptedStorageCtx::new(vec![Ok(())]);
-        get(&block, "/my%20docs/a%20b.txt", &ctx)
-            .await
-            .expect("inside the prefix");
-        assert_eq!(ctx.calls(), vec!["a b.txt".to_string()]);
+    async fn web_prefix_may_be_written_in_any_spelling() {
+        for prefix in ["/my%20docs", "/my docs", "/%6Dy%20docs/", "//my%20docs//"] {
+            let config = format!(r#"{{"web_prefix":"{prefix}"}}"#);
+            let block = init_with(config.as_bytes()).await;
+            let ctx = ScriptedStorageCtx::new(vec![Ok(())]);
+            get(&block, "/my%20docs/a%20b.txt", &ctx)
+                .await
+                .unwrap_or_else(|e| panic!("{prefix}: {e:?}"));
+            assert_eq!(ctx.calls(), vec!["a b.txt".to_string()], "{prefix}");
+        }
     }
 }

@@ -210,17 +210,18 @@ impl Wafer {
     /// a request, and the discovery documents cannot describe the pair
     /// truthfully: `wafer_core::discovery::generate_openapi` keys operations
     /// by method and path, so of two identical paths the later replaces the
-    /// earlier, and two paths differing only in placeholder names are
-    /// published under two keys for one route — either way with nothing
-    /// reported. The collision is refused here instead, aggregated like
-    /// [`Self::fail_on_duplicate_tool_names`].
+    /// earlier, and two paths differing only in spelling or in placeholder
+    /// names are published under two keys for one route — either way with
+    /// nothing reported. The collision is refused here instead, aggregated
+    /// like [`Self::fail_on_duplicate_tool_names`].
     ///
-    /// Routes are compared by [`wafer_block::route_shape`]: placeholders
-    /// match regardless of their names, so `/items/{id}` and
-    /// `/items/{item_id}` collide, while a rest placeholder (`{key...}`)
-    /// stays distinct from a single-segment one. Every declared endpoint
-    /// counts, with or without a schema — a route is claimed by being
-    /// declared.
+    /// Routes are compared in the one spelling request paths have
+    /// ([`wafer_block::canonical_pattern`]), so `/my items` and `/my%20items`
+    /// collide, and by [`wafer_block::route_shape`]: placeholders match
+    /// regardless of their names, so `/items/{id}` and `/items/{item_id}`
+    /// collide, while a rest placeholder (`{key...}`) stays distinct from a
+    /// single-segment one. Every declared endpoint counts, with or without a
+    /// schema — a route is claimed by being declared.
     fn fail_on_duplicate_endpoint_routes(&self) -> Result<(), RuntimeError> {
         // BTreeMap so the aggregated message is sorted and stable across
         // boots; `registration.blocks` is a HashMap. Keyed by the method's
@@ -232,7 +233,8 @@ impl Wafer {
         for registered in self.registration.blocks.values() {
             let info = &registered.info;
             for ep in &info.endpoints {
-                let route = wafer_block::route_shape(&ep.path).into_owned();
+                let pattern = wafer_block::canonical_pattern(&ep.path);
+                let route = wafer_block::route_shape(&pattern).into_owned();
                 claimants
                     .entry((route, ep.method.to_string()))
                     .or_insert_with(|| (ep.method, Vec::new()))
@@ -1087,6 +1089,30 @@ mod endpoint_uniqueness_tests {
             "GET /api/items/{} declared by 2 endpoints",
             "block `test/items` GET /api/items/{id}",
             "block `test/more-items` GET /api/items/{item_id}",
+        ] {
+            assert!(msg.contains(expected), "message: {msg}");
+        }
+    }
+
+    /// The route is reported in the one spelling request paths have, each
+    /// endpoint as its block declares it.
+    #[test]
+    fn routes_differing_only_in_spelling_collide() {
+        let wafer = wafer_with(vec![
+            items("test/items", vec![BlockEndpoint::get("/api/my items/{id}")]),
+            items(
+                "test/more-items",
+                vec![BlockEndpoint::get("/api/my%20items/{item_id}")],
+            ),
+        ]);
+        let err = wafer
+            .fail_on_duplicate_endpoint_routes()
+            .expect_err("both are the route of every `/api/my%20items/<x>`");
+        let msg = err.to_string();
+        for expected in [
+            "GET /api/my%20items/{} declared by 2 endpoints",
+            "block `test/items` GET /api/my items/{id}",
+            "block `test/more-items` GET /api/my%20items/{item_id}",
         ] {
             assert!(msg.contains(expected), "message: {msg}");
         }
