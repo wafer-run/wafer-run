@@ -78,10 +78,20 @@
 //! never an unrelated cookie that happens to share its `resp.set_cookie.*`
 //! key.
 //!
-//! A responding step replaces the flow's body, so the body hints an earlier
-//! responder left — the `resp.stream` marker and `resp.content_length` —
-//! are removed before its meta is laid over: a streamed terminal never
-//! leads with another step's declared length.
+//! A responding step replaces the flow's body, so what an earlier responder
+//! said of its own body is removed before the step's meta is laid over:
+//! - the body hints, the `resp.stream` marker and `resp.content_length`: a
+//!   streamed terminal never leads with another step's declared length;
+//! - when the step has a body, a status that allows none (204, 205 or 304,
+//!   see `wafer_block::http_codec::status_allows_body`): the body is sent,
+//!   with the step's own status or 200. A stream that has begun counts as a
+//!   body, also when its first chunk is empty, and so does the array an
+//!   `each` step leaves.
+//!
+//! Otherwise a status stays until a later step sets its own. A step that
+//! answers 404 followed by one that only renders the page is a 404, and a
+//! step that answers 204 followed by a middleware, or by a step that answers
+//! without a body, is a 204.
 //!
 //! # Short-circuit terminals keep the middleware's response headers
 //!
@@ -164,6 +174,11 @@
 //!   short-circuit error does (an error whose own meta cannot be sent
 //!   becomes `Internal`); and a `Halt`, `Drop` or `Continue` — which cannot
 //!   follow a body — becomes such an `Internal` error;
+//! - the first chunk may be an empty one: the head is final there too,
+//!   whatever its status. So when a step streams a 304, an empty chunk and
+//!   then a `Complete` with an `ETag`, the `ETag` is not sent. Outside a flow
+//!   it is: `wafer_block::http_codec::open_response` reads on to the first
+//!   byte, or the end, under a status that allows no body;
 //! - the `block_end` span of the step and the `flow_end` hook of every flow
 //!   of the chain fire when the head is known — the leading meta and first
 //!   chunk read — not when the body ends. The flow's timeout is checked
@@ -758,6 +773,9 @@ async fn run_each(
             )));
         }
     };
+    // The array is a body, whatever an item's response, or an earlier
+    // step's, said of its own.
+    response_meta::forget_body(&mut state.msg.meta, true);
     state.acc.set(&step.id, results);
     Ok(())
 }
@@ -996,6 +1014,7 @@ async fn run_invocation(
     // --- Process result ---
     match buf {
         Ok(response) => {
+            let has_body = !response.body.is_empty();
             state.body = Arc::new(response.body);
 
             // Lay the response's meta over the message (see the module docs)
@@ -1004,6 +1023,7 @@ async fn run_invocation(
                 &mut state.responder_record,
                 &mut state.msg.meta,
                 response.meta,
+                has_body,
             );
             Ok(InvocationOutcome::Responded)
         }
@@ -1076,7 +1096,9 @@ fn forward_stream(
     if let Some(invalid) = response_meta::first_unsendable(&meta) {
         return unsendable_meta_error(step, &invalid);
     }
-    response_meta::apply_response(&mut state.responder_record, &mut state.msg.meta, meta);
+    // The stream has begun, so it is a body. Its first chunk may be empty:
+    // reading on to the first byte would hold the head back.
+    response_meta::apply_response(&mut state.responder_record, &mut state.msg.meta, meta, true);
     ShortCircuit::Stream {
         output,
         step: format!("block '{}' in step '{}'", step.block_label, step.id),
