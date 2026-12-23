@@ -52,6 +52,16 @@ fn actions_from_ops(ops: &[&str], spec_for: fn(&str) -> ActionSpec) -> HashMap<S
         .collect()
 }
 
+/// Schema of a wire field that holds bytes. JSON has no byte string, so a
+/// JSON guest writes and reads such a field as an array of numbers.
+fn bytes_schema(description: &str) -> serde_json::Value {
+    json!({
+        "type": "array",
+        "items": { "type": "integer", "minimum": 0, "maximum": 255 },
+        "description": description
+    })
+}
+
 /// Middleware — inspects/modifies messages flowing through a pipeline.
 /// Returns `Continue` to pass through, or `Respond`/`Error`/`Drop` to short-circuit.
 /// Action-agnostic: handles any message kind.
@@ -906,7 +916,7 @@ fn storage_action_spec(op: &str) -> ActionSpec {
                 "properties": {
                     "folder": { "type": "string" },
                     "key": { "type": "string" },
-                    "data": { "type": "string", "description": "Base64-encoded bytes" },
+                    "data": bytes_schema("Object body bytes. A MessagePack request may carry them as a byte string, as the SDK's does."),
                     "content_type": { "type": "string", "default": "application/octet-stream" }
                 },
                 "required": ["folder", "key", "data"]

@@ -239,6 +239,32 @@ async fn json_guest_storage_round_trip() {
     );
 }
 
+/// A JSON guest sends an object's body as an array of numbers. One that sends
+/// text is told what the field takes, and nothing is stored at the key.
+#[tokio::test]
+async fn json_guest_cannot_put_text_as_an_object_body() {
+    let out = run("test.storage_text").await;
+    let answers = String::from_utf8(out.body).expect("two JSON errors");
+    let errors: Vec<serde_json::Value> = answers
+        .split('\n')
+        .map(|line| {
+            serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("the put and the get must both fail ({e}): {answers:?}"))
+        })
+        .collect();
+    let [put, get] = &errors[..] else {
+        panic!("expected one error of the put and one of the get: {answers:?}");
+    };
+    assert_eq!(put["code"], "InvalidArgument", "storage.put (error: {put})");
+    assert!(
+        put["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("expected a byte string or an array of numbers")),
+        "the refusal must say what `data` takes (error: {put})"
+    );
+    assert_eq!(get["code"], "NotFound", "storage.get (error: {get})");
+}
+
 /// C1 regression, end to end: the guest reads its own folder `notes` with key
 /// `../../other`. The composed resource
 /// (`test/json-host-guest/notes/../../other`) sits textually beneath the

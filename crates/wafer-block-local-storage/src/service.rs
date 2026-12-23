@@ -81,6 +81,9 @@ fn is_staging(path: &Path, staging: &Path) -> bool {
 /// because a write is renamed there from the root's staging directory; a
 /// folder mounted or symlinked onto another filesystem fails every write with
 /// an error that says so.
+///
+/// On Unix every object it writes is a file with mode 0600: only the user the
+/// server runs as, and root, can open it.
 pub struct LocalStorageService {
     root: PathBuf,
 }
@@ -204,8 +207,11 @@ impl LocalStorageService {
     /// rename and, on Unix, the key's directory after it, so a power loss
     /// leaves the previous object or the new one, never an empty file.
     ///
-    /// Shared by both `put` (buffered) and `put_streaming` so the atomicity
-    /// guarantee cannot drift between them.
+    /// On Unix the temp file is created with mode 0600 and the rename keeps
+    /// it, whatever mode the object it replaces had.
+    ///
+    /// Shared by both `put` (buffered) and `put_streaming` so these
+    /// guarantees cannot drift between them.
     async fn atomic_write<F, Fut>(&self, path: &Path, fill: F) -> Result<(), StorageError>
     where
         F: FnOnce(tokio::fs::File) -> Fut,
@@ -229,7 +235,12 @@ impl LocalStorageService {
 
         // Fill + flush the temp file; on any error remove it and propagate.
         let filled = async {
-            let file = tokio::fs::File::create(&tmp)
+            let mut options = tokio::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            options.mode(0o600);
+            let file = options
+                .open(&tmp)
                 .await
                 .map_err(|e| StorageError::Internal(format!("create temp {tmp:?}: {e}")))?;
             let mut file = fill(file).await?;
@@ -962,6 +973,45 @@ mod tests {
         let listing = svc.list("f", &ListOptions::default()).await.expect("list");
         let keys: Vec<&str> = listing.objects.iter().map(|o| o.key.as_str()).collect();
         assert_eq!(keys, vec!["k.bin"], "no temp-file residue after overwrite");
+    }
+
+    /// Every write leaves a file that only the server's user can read and
+    /// write: a buffered one, a streamed one, and one over a file whose mode
+    /// was wider.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stored_files_belong_to_the_server_alone() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempdir();
+        let svc = LocalStorageService::new(&tmp).expect("create svc");
+        let folder = svc.root.join("f");
+        let assert_private = |key: &str, after: &str| {
+            let metadata = fs::metadata(folder.join(key)).expect("metadata");
+            let mode = metadata.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{key} has mode {mode:o} after {after}");
+        };
+
+        svc.put("f", "a.bin", b"first", "application/octet-stream")
+            .await
+            .expect("put");
+        assert_private("a.bin", "a put");
+
+        let body = InputStream::from_stream(futures::stream::iter(vec![
+            Ok(b"in ".to_vec()),
+            Ok(b"chunks".to_vec()),
+        ]));
+        svc.put_streaming("f", "b.bin", body, "application/octet-stream")
+            .await
+            .expect("put_streaming");
+        assert_private("b.bin", "a put_streaming");
+
+        fs::set_permissions(folder.join("a.bin"), fs::Permissions::from_mode(0o644))
+            .expect("set_permissions");
+        svc.put("f", "a.bin", b"second", "application/octet-stream")
+            .await
+            .expect("put over the 0644 file");
+        assert_private("a.bin", "a put over a 0644 file");
     }
 
     /// Cursor mode: an empty cursor returns the first page plus a `next_cursor`;

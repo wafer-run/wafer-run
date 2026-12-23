@@ -4,6 +4,15 @@
 
 ### Breaking changes
 
+- **On Unix, local storage writes every object with mode 0600.** Only the
+  user the server runs as, and root, can open the file. This holds for
+  `LocalStorageService`'s `put` and `put_streaming`, and for a key that is
+  written again. A file stored by an earlier version keeps its mode until
+  then.
+  - Migrate: a program that reads the storage root itself, such as a web
+    server or a backup job, has to run as the server's user or as root, or
+    read the objects through the storage block.
+
 - **Native SQLite's `query_raw` refuses SQL that is not exactly one
   statement** (rusqlite 0.32 -> 0.43, for RUSTSEC-2026-0459 in the bundled
   SQLite). A second statement after the first was run silently dropped
@@ -3125,6 +3134,14 @@
 
 ### Fixed
 
+- `storage.put` sends an object's bytes as a MessagePack byte string, so a
+  request is as large as the object plus a few dozen bytes, whatever the
+  bytes are. The Rust types stay the same, and old and new guests and hosts
+  work together in every combination: `wire::storage::PutRequest::data`
+  still decodes from an array of numbers, and a host of an earlier version
+  reads the byte string. A JSON guest sends an array of numbers, as before.
+  Text is refused, as before; the error now names both forms, and the
+  `storage@v1` schema describes the array.
 - **`validate_all_block_configs` logs one line per call, not one per
   block.** When the config source failed, the validator wrote a line per
   config-declaring block, each with the source's error text. A source that

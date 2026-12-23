@@ -7,8 +7,13 @@
 //! admits for its owner, the admin block, or a Storage grant. `key` is always
 //! relative to the folder.
 
+use std::fmt;
+
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{
+    de::{self, value::SeqAccessDeserializer, SeqAccess, Visitor},
+    Deserialize, Deserializer, Serialize,
+};
 
 // --- Requests ---
 
@@ -20,7 +25,13 @@ pub struct PutRequest {
     pub folder: String,
     /// Object key within `folder`.
     pub key: String,
-    /// Object body bytes.
+    /// Object body bytes, a byte string on the wire. An array of numbers
+    /// decodes too: a guest built with an earlier SDK sends one, and so does
+    /// a JSON guest. Text is refused.
+    #[serde(
+        serialize_with = "serde_bytes::serialize",
+        deserialize_with = "deserialize_body"
+    )]
     pub data: Vec<u8>,
     /// MIME type (defaults to `application/octet-stream`).
     #[serde(default = "default_content_type")]
@@ -29,6 +40,37 @@ pub struct PutRequest {
 
 fn default_content_type() -> String {
     "application/octet-stream".to_string()
+}
+
+/// Read an object body from a byte string or an array of numbers.
+///
+/// `serde_bytes` would take text as well, and a JSON guest that sent its body
+/// as Base64 would have the Base64 stored instead of being told.
+fn deserialize_body<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct BodyVisitor;
+
+    impl<'de> Visitor<'de> for BodyVisitor {
+        type Value = Vec<u8>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a byte string or an array of numbers")
+        }
+
+        fn visit_bytes<E: de::Error>(self, bytes: &[u8]) -> Result<Self::Value, E> {
+            Ok(bytes.to_vec())
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, numbers: A) -> Result<Self::Value, A::Error> {
+            Vec::deserialize(SeqAccessDeserializer::new(numbers))
+        }
+    }
+
+    // Not `deserialize_bytes`: serde_json answers that with the bytes of a
+    // text.
+    deserializer.deserialize_any(BodyVisitor)
 }
 
 /// Header frame for `storage.put_streaming` — the object metadata that
@@ -192,6 +234,67 @@ mod tests {
         assert_eq!(decoded.key, original.key);
         assert_eq!(decoded.data, original.data);
         assert_eq!(decoded.content_type, original.content_type);
+    }
+
+    /// `PutRequest` as an SDK or a host from before the byte string has it:
+    /// `data` is a plain `Vec<u8>`, an array of numbers on the wire. The host
+    /// makes the same array of a JSON guest's request.
+    #[derive(Serialize, Deserialize)]
+    struct ArrayPutRequest {
+        folder: String,
+        key: String,
+        data: Vec<u8>,
+        content_type: String,
+    }
+
+    #[test]
+    fn put_request_still_reads_an_array_of_numbers() {
+        let sent = ArrayPutRequest {
+            folder: "uploads".into(),
+            key: "avatar.png".into(),
+            data: (0..=255).collect(),
+            content_type: "image/png".into(),
+        };
+        let encoded = codec::encode(&sent).expect("encode");
+        let decoded: PutRequest = codec::decode(&encoded).expect("decode");
+        assert_eq!(decoded.folder, sent.folder);
+        assert_eq!(decoded.key, sent.key);
+        assert_eq!(decoded.data, sent.data);
+        assert_eq!(decoded.content_type, sent.content_type);
+    }
+
+    #[test]
+    fn a_host_that_expects_an_array_of_numbers_reads_put_request() {
+        let sent = PutRequest {
+            folder: "uploads".into(),
+            key: "avatar.png".into(),
+            data: (0..=255).collect(),
+            content_type: "image/png".into(),
+        };
+        let encoded = codec::encode(&sent).expect("encode");
+        let decoded: ArrayPutRequest = codec::decode(&encoded).expect("decode");
+        assert_eq!(decoded.folder, sent.folder);
+        assert_eq!(decoded.key, sent.key);
+        assert_eq!(decoded.data, sent.data);
+        assert_eq!(decoded.content_type, sent.content_type);
+    }
+
+    #[test]
+    fn put_request_refuses_text_as_data() {
+        let request = serde_json::json!({
+            "folder": "uploads",
+            "key": "avatar.png",
+            "data": "3q2+7w==",
+            "content_type": "image/png",
+        });
+        let encoded = codec::encode(&request).expect("encode");
+        let err = codec::decode::<PutRequest>(&encoded).expect_err("text is not a body");
+        assert_eq!(
+            err.cause(),
+            "invalid type: string \"3q2+7w==\", expected a byte string or an array of numbers"
+        );
+        // And straight from JSON, where `deserialize_bytes` would take it.
+        serde_json::from_str::<PutRequest>(&request.to_string()).expect_err("text is not a body");
     }
 
     #[test]
@@ -368,17 +471,20 @@ mod tests {
 
     #[test]
     fn put_request_no_inflation() {
-        // 1 MiB body must fit in ~1.05 MiB encoded (5% headroom).
+        // 0xFF, because MessagePack writes a number below 128 in one byte and
+        // a larger one in two: zeros would encode as small in an array of
+        // numbers as in a byte string. The 64 bytes hold everything else: the
+        // field names, the other values and the body's length.
         let req = PutRequest {
             folder: "f".into(),
             key: "k".into(),
-            data: vec![0u8; 1024 * 1024],
+            data: vec![0xFF; 1024 * 1024],
             content_type: "application/octet-stream".into(),
         };
         let encoded = codec::encode(&req).expect("encode");
         assert!(
-            encoded.len() < 1024 * 1024 + (1024 * 1024 / 20),
-            "PutRequest data inflated to {} bytes — should be ~1 MiB",
+            encoded.len() <= 1024 * 1024 + 64,
+            "a 1 MiB PutRequest encoded to {} bytes — should be at most 1 MiB + 64",
             encoded.len()
         );
     }
@@ -418,7 +524,7 @@ mod tests {
         let encoded = codec::encode(&req).expect("encode");
         let hex: String = encoded.iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(
-            hex, "84a6666f6c646572a0a36b6579a0a46461746190ac636f6e74656e745f74797065a0",
+            hex, "84a6666f6c646572a0a36b6579a0a464617461c400ac636f6e74656e745f74797065a0",
             "PutRequest schema changed — review consumer impact before updating this literal"
         );
     }
