@@ -354,9 +354,13 @@
   `wafer-run/http-listener`: Unavailable: cannot listen on 127.0.0.1:8080:
   Address already in use".
   - Added: `RuntimeError::BlockStart(Vec<BlockStartError>)`, with
-    `BlockStartError { block, error }`. It holds every block that failed,
-    sorted by name. Any block can fail a start this way. For a WASM guest
-    an error, a trap and spent fuel all count.
+    `BlockStartError { block, error, init_failure }`. It holds every block
+    that failed, sorted by name. Any block can fail a start this way. For a
+    WASM guest an error, a trap and spent fuel all count. `init_failure` is
+    the reason the block's `Init` failed, if it did, and the message shows
+    it: "FailedPrecondition: not initialized (lifecycle init failed:
+    InvalidArgument: listen (host:port) is required when a flow or block is
+    set)".
   - Changed: `Wafer::run_start_lifecycle()` returns `Result<(),
     RuntimeError>`. It sends `Start` to every block, then returns what
     failed.
@@ -365,6 +369,9 @@
     is declared without a default. The `wafer-run/http-server` flow sets
     the listener's `flow`, so it needs a `listen`. Without a flow or block
     the listener opens nothing, as before.
+  - Changed: the listener's `listening` event is logged before `start()`
+    returns, and its `addr` is the address that is open. With `listen` on
+    port 0 that is the port the system chose.
   - Migrating: an embedder that drives the boot itself calls
     `run_start_lifecycle()` before `bind_all()`, because the port opens
     there, and handles its error: it stops the blocks with `shutdown()` and

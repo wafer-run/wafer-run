@@ -1045,8 +1045,9 @@ async fn serve_connection(
 /// block-message pipeline.
 pub(crate) struct HttpListenerBlock {
     settings: OnceLock<ListenerSettings>,
-    /// The port `Start` opened, until `bind` serves it or `Stop` closes it.
-    socket: Mutex<Option<TcpListener>>,
+    /// The port `Start` opened and its address, until `bind` serves it or
+    /// `Stop` closes it.
+    socket: Mutex<Option<(TcpListener, SocketAddr)>>,
     shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
     /// The server task `bind` spawned; `Stop` awaits it so the listener has
     /// drained (or aborted) its connections when `Stop` returns.
@@ -1203,20 +1204,24 @@ impl Block for HttpListenerBlock {
         }
 
         if event.event_type == LifecycleType::Start {
-            let settings = self.settings.get().ok_or_else(|| {
-                WaferError::new(
-                    ErrorCode::FailedPrecondition,
-                    "not initialized: Init failed or did not run",
-                )
-            })?;
+            let settings = self
+                .settings
+                .get()
+                .ok_or_else(|| WaferError::new(ErrorCode::FailedPrecondition, "not initialized"))?;
             if settings.target.is_some() {
-                let listener = TcpListener::bind(&settings.listen).await.map_err(|e| {
-                    WaferError::new(
-                        ErrorCode::Unavailable,
-                        format!("cannot listen on {}: {e}", settings.listen),
-                    )
-                })?;
-                *self.socket.lock() = Some(listener);
+                let opened = TcpListener::bind(&settings.listen)
+                    .await
+                    .and_then(|listener| {
+                        let addr = listener.local_addr()?;
+                        Ok((listener, addr))
+                    })
+                    .map_err(|e| {
+                        WaferError::new(
+                            ErrorCode::Unavailable,
+                            format!("cannot listen on {}: {e}", settings.listen),
+                        )
+                    })?;
+                *self.socket.lock() = Some(opened);
             }
         }
 
@@ -1247,13 +1252,12 @@ impl Block for HttpListenerBlock {
         let Some(target) = settings.target.clone() else {
             return;
         };
-        let Some(listener) = self.socket.lock().take() else {
+        let Some((listener, addr)) = self.socket.lock().take() else {
             tracing::error!(
                 "wafer-run/http-listener has no open port to serve: Start failed or did not run"
             );
             return;
         };
-        let listen = settings.listen.clone();
         let limits = settings.limits;
         let cx = Arc::new(RequestContext {
             runtime: *handle,
@@ -1265,23 +1269,24 @@ impl Block for HttpListenerBlock {
         let (tx, rx) = oneshot::channel();
         *self.shutdown_tx.lock() = Some(tx);
 
+        // CONTRACT: See wafer-run/src/runtime/lifecycle.rs::start for the
+        // full description. This event must remain target = "wafer.runtime",
+        // event = "listening", with an `addr` field carrying the address that
+        // is open (for port 0 in `listen`, the port the system chose).
+        // Consumed by `wafer dev`'s boot summary in
+        // wafer-cli/src/commands/dev/summary.rs.
+        tracing::info!(
+            target: "wafer.runtime",
+            event = "listening",
+            %addr,
+            "wafer-run/http-listener listening"
+        );
+
         let server = tokio::spawn(async move {
             let handler = axum::routing::any(move |req: Request| dispatch_request(cx.clone(), req));
             let app = axum::Router::new()
                 .route("/{*rest}", handler.clone())
                 .route("/", handler);
-
-            // CONTRACT: See wafer-run/src/runtime/lifecycle.rs::start for the
-            // full description. This event must remain
-            // target = "wafer.runtime", event = "listening", with an `addr`
-            // field carrying the bind address. Consumed by `wafer dev`'s boot
-            // summary in wafer-cli/src/commands/dev/summary.rs.
-            tracing::info!(
-                target: "wafer.runtime",
-                event = "listening",
-                addr = %listen,
-                "wafer-run/http-listener listening"
-            );
 
             serve(listener, app, limits, rx).await;
         });

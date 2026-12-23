@@ -254,6 +254,10 @@ pub struct BlockStartError {
     pub block: String,
     /// The error its `Start` returned.
     pub error: crate::core_types::WaferError,
+    /// Why the block's `Init` failed, when it did, as
+    /// [`BlockInitState`](crate::BlockInitState) reports it. A failed `Init`
+    /// does not end the start by itself; it is often what `error` comes from.
+    pub init_failure: Option<String>,
 }
 
 /// Rejection reasons surfaced by [`crate::registry::BlockRegistry::add_alias`]
@@ -494,7 +498,11 @@ fn render_grant_rejection(e: &GrantValidationError) -> String {
 }
 
 fn render_block_start_error(e: &BlockStartError) -> String {
-    format!("  - block `{}`: {}", e.block, e.error)
+    let failed = format!("  - block `{}`: {}", e.block, e.error);
+    match &e.init_failure {
+        Some(reason) => format!("{failed} ({reason})"),
+        None => failed,
+    }
 }
 
 fn render_duplicate_tool_name(e: &DuplicateToolNameError) -> String {
@@ -630,17 +638,20 @@ mod tests {
             BlockStartError {
                 block: "org/listener".into(),
                 error: WaferError::new(ErrorCode::Unavailable, "cannot listen on 127.0.0.1:80"),
+                init_failure: None,
             },
             BlockStartError {
                 block: "org/queue".into(),
-                error: WaferError::new(ErrorCode::FailedPrecondition, "no broker"),
+                error: WaferError::new(ErrorCode::FailedPrecondition, "not initialized"),
+                init_failure: Some("lifecycle init failed: Unavailable: no broker".into()),
             },
         ]);
         assert_eq!(
             err.to_string(),
             "2 block(s) failed to start:\n  \
              - block `org/listener`: Unavailable: cannot listen on 127.0.0.1:80\n  \
-             - block `org/queue`: FailedPrecondition: no broker",
+             - block `org/queue`: FailedPrecondition: not initialized \
+             (lifecycle init failed: Unavailable: no broker)",
         );
     }
 

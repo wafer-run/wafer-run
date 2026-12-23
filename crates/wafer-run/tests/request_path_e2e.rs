@@ -8,11 +8,7 @@
 //! One test runs the flow with messages of its own instead, as an embedding
 //! host does.
 
-use std::{
-    net::SocketAddr,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{net::SocketAddr, sync::Arc};
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
@@ -143,8 +139,7 @@ struct Site {
 }
 
 impl Site {
-    /// Start it with `web` as the web block's config and wait until it
-    /// accepts connections.
+    /// Start it with `web` as the web block's config.
     async fn start(web: Value) -> Self {
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .and_then(|l| l.local_addr())
@@ -181,14 +176,6 @@ impl Site {
             .expect("register the storage");
         let wafer = wafer.start().await.expect("start the runtime");
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while TcpStream::connect(addr).await.is_err() {
-            assert!(
-                Instant::now() < deadline,
-                "the listener never came up on {addr}"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
         Self { wafer, addr }
     }
 

@@ -329,7 +329,7 @@ async fn started_block(extra: serde_json::Value) -> (HttpListenerBlock, SocketAd
         .socket
         .lock()
         .as_ref()
-        .and_then(|socket| socket.local_addr().ok())
+        .map(|(_, addr)| *addr)
         .expect("Start opened a port");
     (block, addr)
 }

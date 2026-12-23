@@ -381,10 +381,13 @@ impl Wafer {
     /// `wafer-run/http-listener` does when its port is taken. Every block is
     /// sent `Start` whatever the others answer, and
     /// [`RuntimeError::BlockStart`] then names each one that failed, sorted by
-    /// name. A consumer that drives its own boot stops the blocks again with
-    /// [`Wafer::shutdown`] and does not go on to `bind_all`.
+    /// name, with the reason its `Init` failed if it did. A consumer that
+    /// drives its own boot stops the blocks again with [`Wafer::shutdown`] and
+    /// does not go on to `bind_all`.
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn run_start_lifecycle(&self) -> Result<(), RuntimeError> {
+        use wafer_block::{error::BlockStartError, BlockInitState};
+
         let mut failed = Vec::new();
         for (name, registered) in &self.registration.blocks {
             // Each block gets its own context so WRAP sees the correct caller_id
@@ -398,7 +401,7 @@ impl Wafer {
                 Arc::new(AtomicBool::new(false)),
                 None,
             );
-            if let Err(e) = registered
+            if let Err(error) = registered
                 .block
                 .lifecycle(
                     &ctx,
@@ -409,10 +412,18 @@ impl Wafer {
                 )
                 .await
             {
-                tracing::error!(block = %name, error = %e, "block start lifecycle failed");
-                failed.push(wafer_block::error::BlockStartError {
+                let init_failure = match self.slot_for(name).init_state() {
+                    BlockInitState::Failed { reason } => Some(reason),
+                    BlockInitState::Retrying { failure, .. } => Some(failure.message),
+                    BlockInitState::NotInitialized
+                    | BlockInitState::Initializing
+                    | BlockInitState::Ready => None,
+                };
+                tracing::error!(block = %name, %error, init_failure, "block start lifecycle failed");
+                failed.push(BlockStartError {
                     block: name.clone(),
-                    error: e,
+                    error,
+                    init_failure,
                 });
             }
         }
