@@ -13,8 +13,10 @@
 //! A pattern may be written in any spelling: it is put into the one spelling
 //! request paths have ([`http_codec::canonical_path`]), so `/my files/**` and
 //! `/my%20files/**` are the same route, and it matches every way to write a
-//! path under it. A captured variable is a segment of that path, so still
-//! percent-encoded: `a%2Fb` is one value.
+//! path under it. Only a `/**` written at its end is the wildcard:
+//! `/x/%2A%2A` matches a request for `/x/**` and no other. A captured variable
+//! is a segment of the request path, so still percent-encoded: `a%2Fb` is one
+//! value.
 //!
 //! Registered link-time as `wafer-run/router` via
 //! [`wafer_block::register_static_block!`]; consumers don't construct

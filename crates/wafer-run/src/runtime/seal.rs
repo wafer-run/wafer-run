@@ -1147,6 +1147,15 @@ mod endpoint_uniqueness_tests {
     }
 
     #[test]
+    fn a_path_that_spells_a_star_and_a_folder_are_different_routes() {
+        let wafer = wafer_with(vec![
+            items("test/items", vec![BlockEndpoint::get("/x/%2A%2A")]),
+            items("test/more-items", vec![BlockEndpoint::get("/x/**")]),
+        ]);
+        assert!(wafer.fail_on_duplicate_endpoint_routes().is_ok());
+    }
+
+    #[test]
     fn a_route_declared_twice_inside_one_block_collides() {
         let wafer = wafer_with(vec![items(
             "test/items",

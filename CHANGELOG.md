@@ -22,7 +22,8 @@
   received, which is now in `http.raw_path`.
   - In that form a character a path segment may hold as it is (RFC 3986
     `pchar`) is written as it is, and every other one as an escape with
-    capital hex digits. Empty segments are merged, `.` and `..` are resolved
+    capital hex digits. A `*` is written `%2A`, because in a route pattern it
+    is the wildcard. Empty segments are merged, `.` and `..` are resolved
     and a trailing slash is kept: `//docs/%40me/caf%c3%a9/` is
     `/docs/@me/caf%C3%A9/`. A path that does not start with `/`
     (`OPTIONS *`) stays as it is.
@@ -31,9 +32,11 @@
   - `wafer-run/router` patterns, `web_prefix` of `wafer-run/web`, and the
     `stats_path`, `monitoring_path` and endpoint templates
     `wafer-run/monitoring` compares may be written in any spelling:
-    `/my files/**` and `/my%20files/**` are one route. `Wafer::seal()`
-    compares declared endpoints the same way: two that differ only in
-    spelling are one route declared twice, which it refuses.
+    `/my files/**` and `/my%20files/**` are one route. Only a `/**` written
+    at the end of a pattern is the wildcard: `/x/%2A%2A` matches a request
+    for `/x/**` and no other. `Wafer::seal()` compares declared endpoints the
+    same way: two that differ only in spelling are one route declared twice,
+    which it refuses.
   - Added: `http_codec::canonical_path`, `http_codec::META_HTTP_RAW_PATH`,
     `wafer_block::canonical_pattern` for a route pattern, and
     `wafer_block_router::Route::raw_path`, the pattern as the operator wrote

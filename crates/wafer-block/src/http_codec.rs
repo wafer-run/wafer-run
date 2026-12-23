@@ -135,8 +135,9 @@ pub fn action_for_http_method(method: &str) -> &'static str {
 // The one spelling of a request path
 // ---------------------------------------------------------------------------
 
-/// Every byte a path segment holds only as an escape: all but RFC 3986
-/// `pchar`.
+/// Every byte a path segment holds only as an escape: each that is no RFC 3986
+/// `pchar`, and `*`, the one `pchar` with a meaning in a route pattern
+/// (`/**`).
 const ESCAPED_IN_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'.')
@@ -148,7 +149,6 @@ const ESCAPED_IN_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'\'')
     .remove(b'(')
     .remove(b')')
-    .remove(b'*')
     .remove(b'+')
     .remove(b',')
     .remove(b';')
@@ -160,12 +160,13 @@ const ESCAPED_IN_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
 /// gives the same text, so a route, a block and a WASM guest that compare a
 /// path all see the same one.
 ///
-/// - A character that a segment may hold as it is (RFC 3986 `pchar`:
-///   letters, digits and `-._~!$&'()*+,;=:@`) is written as it is: `/%40me`
-///   is `/@me`.
+/// - A character that a segment may hold as it is (RFC 3986 `pchar`), other
+///   than `*`, is written as it is: letters, digits and `-._~!$&'()+,;=:@`.
+///   `/%40me` is `/@me`.
 /// - Every other character is written as an escape with capital hex digits:
 ///   `/a b` is `/a%20b`, `/caf%c3%a9` is `/caf%C3%A9`, and an escaped `/`
-///   stays `%2F`, inside its segment. A `%` that starts no escape is the
+///   stays `%2F`, inside its segment. A `*` is `%2A`, because in a route
+///   pattern it is the wildcard (`/**`). A `%` that starts no escape is the
 ///   character `%`, so `%25`.
 /// - Empty segments are merged, and `.` and `..` segments are resolved (RFC
 ///   3986 §5.2.4): `/a//b` is `/a/b` and `/a/../b` is `/b`. A trailing slash
@@ -1632,11 +1633,15 @@ mod tests {
             // What a segment may hold is written as it is.
             ("/%64ocs", "/docs"),
             ("/%40me", "/@me"),
-            ("/-._~!$&'()*+,;=:@", "/-._~!$&'()*+,;=:@"),
+            ("/-._~!$&'()+,;=:@", "/-._~!$&'()+,;=:@"),
             (
-                "/x%2D%2E%5F%7E%21%24%26%27%28%29%2A%2B%2C%3B%3D%3A%40",
-                "/x-._~!$&'()*+,;=:@",
+                "/x%2D%2E%5F%7E%21%24%26%27%28%29%2B%2C%3B%3D%3A%40",
+                "/x-._~!$&'()+,;=:@",
             ),
+            // All but a `*`: in a route pattern it is the wildcard.
+            ("/x/**", "/x/%2A%2A"),
+            ("/x/%2A%2A", "/x/%2A%2A"),
+            ("/x/a*b", "/x/a%2Ab"),
             // Everything else is an escape with capital digits.
             ("/a%2fb", "/a%2Fb"),
             ("/a%5cb", "/a%5Cb"),

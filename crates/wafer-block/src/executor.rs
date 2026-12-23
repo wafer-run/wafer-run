@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use crate::{
-    http_codec::{canonical_segment, canonical_segments},
+    http_codec::{canonical_path, canonical_segment, canonical_segments},
     meta::META_REQ_PARAM_PREFIX,
     Message,
 };
@@ -83,21 +83,25 @@ fn is_placeholder(segment: &str) -> bool {
 }
 
 /// A route pattern in the one spelling request paths have
-/// ([`canonical_path`](crate::http_codec::canonical_path)), ready for
-/// [`match_path`]: `/my files/**` becomes `/my%20files/**`.
+/// ([`canonical_path`]), ready for [`match_path`]: `/my files/**` becomes
+/// `/my%20files/**`.
 ///
-/// `{name}` segments stay as they are. A pattern ending in `/**` has none:
-/// [`match_path`] reads its braces as text, so they are written as text is,
-/// `%7B` and `%7D`.
+/// A `/**` written at the end stays the wildcard. In a pattern without one, a
+/// `{name}` segment stays a placeholder. Everything else is text, written as
+/// it is in a request path: `/x/%2A%2A` matches a request for `/x/**` and no
+/// other.
 pub fn canonical_pattern(pattern: &str) -> String {
-    let has_placeholders = !pattern.ends_with("/**");
-    canonical_segments(pattern, |segment| {
-        if has_placeholders && is_placeholder(segment) {
-            segment.to_string()
-        } else {
-            canonical_segment(segment)
-        }
-    })
+    match pattern.strip_suffix("/**") {
+        // `match_path` reads braces before `/**` as text.
+        Some(folder) => format!("{}/**", canonical_path(folder).trim_end_matches('/')),
+        None => canonical_segments(pattern, |segment| {
+            if is_placeholder(segment) {
+                segment.to_string()
+            } else {
+                canonical_segment(segment)
+            }
+        }),
+    }
 }
 
 /// Match a request path against a route pattern.
@@ -220,6 +224,12 @@ mod tests {
             // `match_path` reads these braces as text.
             ("/v{n}/items", "/v%7Bn%7D/items"),
             ("/a/{x}/**", "/a/%7Bx%7D/**"),
+            // Only the `/**` a pattern is written with at its end is the
+            // wildcard; every other `*` is text.
+            ("/x/%2A%2A", "/x/%2A%2A"),
+            ("/x/a*b", "/x/a%2Ab"),
+            ("/x/**/a", "/x/%2A%2A/a"),
+            ("/x/%2a/**", "/x/%2A/**"),
         ] {
             assert_eq!(canonical_pattern(written), canonical, "{written}");
         }

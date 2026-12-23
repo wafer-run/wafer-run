@@ -80,16 +80,18 @@ const SITE_FOLDER: &str = "wafer-run/web/public";
 
 /// The files in it. The body of each is its own key, so an answer says which
 /// file it is.
-const FILES: [&str; 10] = [
+const FILES: [&str; 12] = [
     "index.html",
     "private/x.txt",
     "@admin/x.txt",
     "my files/x.txt",
     "privé/x.txt",
+    "x/secret.txt",
     "a b.txt",
     "café.txt",
     "photo (1).txt",
     "a+b.txt",
+    "a*b.txt",
     "100%.txt",
 ];
 
@@ -130,8 +132,8 @@ impl StorageService for Files {
     }
 }
 
-/// A running site: four folders and `/items/{id}/tags` go to [`Handler`],
-/// everything else to the web block.
+/// A running site: four folders, the one path `/x/%2A%2A` and
+/// `/items/{id}/tags` go to [`Handler`], everything else to the web block.
 struct Site {
     wafer: Arc<Wafer>,
     addr: SocketAddr,
@@ -163,6 +165,7 @@ impl Site {
                 { "path": "/@admin/**", "block": HANDLER },
                 { "path": "/my files/**", "block": HANDLER },
                 { "path": "/privé/**", "block": HANDLER },
+                { "path": "/x/%2A%2A", "block": HANDLER },
                 { "path": "/items/{id}/tags", "block": HANDLER },
                 { "path": "/**", "block": "wafer-run/web" },
             ]}),
@@ -261,6 +264,22 @@ async fn a_route_matches_every_way_to_write_its_path() {
     site.stop().await;
 }
 
+/// A `*` in a path is text, and so is an escaped one in a route: the route
+/// `/x/%2A%2A` is the one path `/x/**`, not the folder `/x`.
+#[tokio::test]
+async fn a_route_that_spells_a_star_is_one_path() {
+    let site = Site::start(json!({})).await;
+    assert_eq!(
+        site.get("/x/secret.txt").await,
+        (200, "x/secret.txt".to_string())
+    );
+    site.assert_handled(
+        ["/x/**", "/x/%2A%2A", "/x/%2a%2a"].map(|sent| (sent, handled(sent, "/x/%2A%2A", ""))),
+    )
+    .await;
+    site.stop().await;
+}
+
 /// An escaped `/` stays inside its segment, so it stays inside the parameter
 /// that segment is bound to.
 #[tokio::test]
@@ -292,6 +311,8 @@ async fn a_file_is_served_under_every_spelling_of_its_name() {
         ("/photo%20%281%29.txt", "photo (1).txt"),
         ("/a+b.txt", "a+b.txt"),
         ("/a%2Bb.txt", "a+b.txt"),
+        ("/a*b.txt", "a*b.txt"),
+        ("/a%2Ab.txt", "a*b.txt"),
         ("/100%25.txt", "100%.txt"),
         ("/100%.txt", "100%.txt"),
     ];
