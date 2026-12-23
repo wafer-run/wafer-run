@@ -44,6 +44,65 @@
   SQLite. A trailing `;` or comment is still one statement. Send statements
   one call each, or as one `exec_raw_transaction`.
 
+- **A request path has one spelling, and a route matches every way to write
+  it.** `http_codec::build_http_message`, which every HTTP adapter calls, puts
+  the path into the form `http_codec::canonical_path` gives. The message
+  kind, `req.resource` and `http.path` hold that form. They held the path as
+  received, which is now in `http.raw_path`.
+  - In that form a character a path segment may hold as it is (RFC 3986
+    `pchar`) is written as it is, and every other one as an escape with
+    capital hex digits. A `*` is written `%2A`, because in a route pattern it
+    is the wildcard. Empty segments are merged, `.` and `..` are resolved
+    and a trailing slash is kept: `//docs/%40me/caf%c3%a9/` is
+    `/docs/@me/caf%C3%A9/`. A path that does not start with `/`
+    (`OPTIONS *`) stays as it is.
+  - A `req.param.*` value the router binds is a segment of that path. An
+    escaped `/` in it stays `%2F`.
+  - `wafer-run/router` patterns, `web_prefix` of `wafer-run/web`, and the
+    `stats_path`, `monitoring_path` and endpoint templates
+    `wafer-run/monitoring` compares may be written in any spelling:
+    `/my files/**` and `/my%20files/**` are one route. Only a `/**` written
+    at the end of a pattern is the wildcard: `/x/%2A%2A` matches a request
+    for `/x/**` and no other. `Wafer::seal()` compares declared endpoints the
+    same way: two that differ only in spelling are one route declared twice,
+    which it refuses.
+  - Added: `http_codec::canonical_path`, `http_codec::META_HTTP_RAW_PATH`,
+    `wafer_block::canonical_pattern` for a route pattern, and
+    `wafer_block_router::Route::raw_path`, the pattern as the operator wrote
+    it, which diagnostics show.
+  - Migrating: a block that compares the path with one that is not in this
+    form, and a host that writes `req.resource` itself, passes its own path
+    through `canonical_path`. For a host that is not written in Rust,
+    `wafer.h`, the Go SDK's `Message` and the Node addon's `run` say how to
+    write it.
+  - Migrating: a block that takes data out of the path which this form
+    changes reads `http.raw_path`. That is a URL inside the path
+    (`/proxy/https://x` arrives as `/proxy/https:/x`), a key with `//` or a
+    dot segment in it, a segment split at `,`, `;`, `=` or `:` (an escaped
+    one is now the same text) and a signature over the path as sent. A log
+    that shows the path as sent reads it too.
+  - Migrating: a `wafer_block_router::Route` written as a struct literal
+    needs the new field `raw_path`.
+
+- **`wafer-run/web` percent-decodes the request path into the storage key.**
+  A file whose name needs escaping in a URL (a space, `#`, `%`, an accent)
+  is served: `/images/My%20Photo.png` serves the key `images/My Photo.png`
+  and `/caf%C3%A9.html` serves `café.html`. The key was the path as the URL
+  spells it.
+  - Each `/`-separated segment is decoded once. A `%` that starts no escape
+    stays a `%`. The index and dotfile rules read the decoded path.
+  - A path with a segment that is not UTF-8, or that decodes to a name with a
+    `/`, a `\` or a control character in it, names no file. It is answered
+    like a file that is not there: the index with `web_spa`, else `NotFound`.
+  - The path is read in the one spelling `canonical_path` gives, which every
+    HTTP adapter writes. One in another spelling is `NotFound`, with
+    `web_spa` too, and a warning in the log tells the host or block that
+    writes `req.resource` to use that function. A message without a path is
+    `NotFound` as well; it got the index.
+  - Migrating: a stored key that itself contains an escape, such as
+    `a%20b`, is now requested as `a%2520b`. Renamed to the plain `a b`, it
+    keeps its URL `a%20b`.
+
 - **A block's transient `Init` failure is classed by what the attempt's own
   database calls saw, and the database has three classes:
   `database.unavailable`, `database.contended`,

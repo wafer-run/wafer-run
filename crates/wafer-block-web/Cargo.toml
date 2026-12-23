@@ -9,6 +9,7 @@ description = "WAFER block: static file server with caching and SPA support"
 wafer-block = { path = "../wafer-block" }
 wafer-core = { path = "../wafer-core" }
 async-trait = { workspace = true }
+percent-encoding = { workspace = true }
 wafer-block-macro = { workspace = true }
 tracing = { workspace = true }
 

@@ -170,6 +170,20 @@ char* wafer_register_block(WaferRuntime* w,
  *                  {"kind": "...", "meta": [{"key": "...", "value": "..."}]}
  *                  Both fields are required; `meta` may be [].
  *
+ * A request path goes into the meta entry "req.resource", in its one
+ * spelling:
+ *   - it starts with "/" and has no empty, "." or ".." segment; a "/" at its
+ *     end stays;
+ *   - in a segment, ASCII letters, digits and -._~!$&'()+,;=:@ are written
+ *     as they are, and every other byte as an escape with capital hex
+ *     digits: "/@me" and "/caf%C3%A9", not "/%40me" and "/caf%c3%a9".
+ * A host that holds the path already escaped decodes each segment once before
+ * it applies these rules: otherwise "%20" becomes "%2520", which is valid and
+ * names another file.
+ * Routes are compared with that text. Another spelling is not converted: it
+ * can miss the route written for the path, and "wafer-run/web" serves no
+ * file for it.
+ *
  * Returns WAFER_ACCEPTED immediately and, once the flow has finished and its
  * response body is collected, invokes `cb` with a JSON result string of the
  * form

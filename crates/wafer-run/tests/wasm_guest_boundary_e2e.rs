@@ -6,6 +6,8 @@
 //!   (`http_codec::build_http_message`) — the only producer of request
 //!   headers — loses `Cookie`, and keeps `Authorization` only because the
 //!   guest declares it in `HeaderPolicy.readable`.
+//!   Its path keys all hold the path the routes match, with the path and the
+//!   query as received beside them.
 //! - Out of the guest: an `Error` result and a `Continue` message go through
 //!   the same `HeaderPolicy.writable` allowlist as a `Respond` result, and a
 //!   `Continue` cannot drop or forge the request headers the guest may not
@@ -135,6 +137,36 @@ async fn guest_sees_only_the_request_headers_it_declares() {
         seen.get("http.header.accept").and_then(|v| v.as_str()),
         Some("text/html")
     );
+}
+
+/// A guest reads the path the routes match from every key that carries the
+/// path, and the path and the query as received from the two raw keys.
+#[tokio::test]
+async fn guest_sees_the_path_the_routes_match() {
+    let wafer = start().await;
+    let request = build_http_message(
+        "GET",
+        "//echo%5Fmeta",
+        "q=%61",
+        "127.0.0.1",
+        [("Accept", "text/html")],
+    );
+    let out = wafer
+        .run_block(GUEST, request, InputStream::empty())
+        .await
+        .collect_buffered()
+        .await
+        .unwrap_or_else(|e| panic!("the guest's route is `GET:/echo_meta`: {e:?}"));
+    let seen: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&out.body).expect("guest echoes its meta as JSON");
+    for (key, value) in [
+        ("req.resource", "/echo_meta"),
+        ("http.path", "/echo_meta"),
+        ("http.raw_path", "//echo%5Fmeta"),
+        ("http.raw_query", "q=%61"),
+    ] {
+        assert_eq!(seen.get(key).and_then(|v| v.as_str()), Some(value), "{key}");
+    }
 }
 
 /// The declaration is data an operator can read: the guest's `BlockInfo`

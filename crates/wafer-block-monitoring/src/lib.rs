@@ -13,6 +13,10 @@
 //! carry reset tokens and share links. A path no block declares is counted
 //! under [`UNMATCHED_ROUTE`].
 //!
+//! The configured endpoint paths and the declared templates may be written in
+//! any spelling: they are compared in the one spelling request paths have
+//! ([`canonical_path`]).
+//!
 //! The stats payload is hand-rolled JSON (not Prometheus / OpenTelemetry).
 //! Who may read it is the `stats_access` setting:
 //! - `roles` (the default): the caller's `auth.user_roles` must contain one
@@ -36,9 +40,9 @@ use std::{
 
 use parking_lot::Mutex;
 use wafer_block::{
-    match_path, meta::META_AUTH_USER_ROLES, Block, BlockConfig, BlockInfo, ConfigVar, Context,
-    ErrorCode, InputStream, InputType, LifecycleEvent, LifecycleType, Message, OutputStream,
-    WaferError,
+    canonical_pattern, http_codec::canonical_path, match_path, meta::META_AUTH_USER_ROLES, Block,
+    BlockConfig, BlockInfo, ConfigVar, Context, ErrorCode, InputStream, InputType, LifecycleEvent,
+    LifecycleType, Message, OutputStream, WaferError,
 };
 use wafer_block_macro::wafer_async_trait;
 
@@ -66,6 +70,18 @@ pub(crate) struct MonitoringBlock {
     /// `ctx.config_get` and falls back to these, or to
     /// [`Settings::default`] when Init supplied no config.
     settings: OnceLock<Settings>,
+    /// The endpoint templates of the runtime's blocks, read when the first
+    /// request is counted: the blocks of a started runtime are fixed.
+    templates: OnceLock<Vec<RouteTemplate>>,
+}
+
+/// An endpoint path some block declares.
+struct RouteTemplate {
+    /// As the block declares it: the key requests are counted under.
+    declared: String,
+    /// In the one spelling request paths have ([`canonical_pattern`]): what
+    /// a request path is matched against.
+    pattern: String,
 }
 
 /// Who may read the stats endpoint.
@@ -165,18 +181,20 @@ impl MonitoringBlock {
                 route_counts: HashMap::new(),
             }),
             settings: OnceLock::new(),
+            templates: OnceLock::new(),
         }
     }
 
     /// Resolve the settings from the per-request context (preferred) or the
-    /// Init-cached settings (or their defaults when Init supplied no config).
+    /// Init-cached settings (or their defaults when Init supplied no config),
+    /// with both paths in the one spelling request paths have.
     fn resolved_settings(&self, ctx: &dyn Context) -> Settings {
         let cached = self.settings.get().cloned().unwrap_or_default();
         let get =
             |key: &str, fallback: String| ctx.config_get(key).map_or(fallback, ToString::to_string);
         Settings {
-            stats_path: get("stats_path", cached.stats_path),
-            monitoring_path: get("monitoring_path", cached.monitoring_path),
+            stats_path: canonical_path(&get("stats_path", cached.stats_path)),
+            monitoring_path: canonical_path(&get("monitoring_path", cached.monitoring_path)),
             stats_access: get("stats_access", cached.stats_access),
             stats_roles: get("stats_roles", cached.stats_roles),
         }
@@ -187,17 +205,24 @@ impl MonitoringBlock {
 /// endpoint path equal to it, else the first template matching it, else
 /// [`UNMATCHED_ROUTE`]. Every key is therefore declared by some block, so
 /// no request-supplied segment is ever stored.
-fn route_template(blocks: &[Arc<BlockInfo>], path: &str) -> String {
-    let templates = || {
-        blocks
-            .iter()
-            .flat_map(|b| b.endpoints.iter())
-            .map(|ep| &ep.path)
-    };
-    templates()
-        .find(|t| t.as_str() == path)
-        .or_else(|| templates().find(|t| match_path(t, path)))
-        .map_or_else(|| UNMATCHED_ROUTE.to_string(), Clone::clone)
+fn route_template(templates: &[RouteTemplate], path: &str) -> String {
+    templates
+        .iter()
+        .find(|t| t.pattern == path)
+        .or_else(|| templates.iter().find(|t| match_path(&t.pattern, path)))
+        .map_or_else(|| UNMATCHED_ROUTE.to_string(), |t| t.declared.clone())
+}
+
+/// Every endpoint path `blocks` declare, in their order.
+fn declared_templates(blocks: &[Arc<BlockInfo>]) -> Vec<RouteTemplate> {
+    blocks
+        .iter()
+        .flat_map(|b| b.endpoints.iter())
+        .map(|ep| RouteTemplate {
+            declared: ep.path.clone(),
+            pattern: canonical_pattern(&ep.path),
+        })
+        .collect()
 }
 
 /// Returns true when `addr` parses as a loopback IP — 127.0.0.0/8
@@ -303,7 +328,10 @@ impl Block for MonitoringBlock {
             return wafer_block::response::ok_json(&payload);
         }
 
-        let route = route_template(ctx.registered_blocks(), path);
+        let templates = self
+            .templates
+            .get_or_init(|| declared_templates(ctx.registered_blocks()));
+        let route = route_template(templates, path);
         {
             let mut stats = self.stats.lock();
             stats.total_requests += 1;
@@ -396,15 +424,19 @@ mod tests {
 
         use super::super::*;
 
-        /// Declares one templated endpoint, so a request under it has a
+        /// Declares two templated endpoints, so a request under one has a
         /// route to be counted as.
         struct Reset;
 
         #[wafer_async_trait]
         impl Block for Reset {
             fn info(&self) -> BlockInfo {
-                BlockInfo::new("test-org/reset", "0.0.1", "http-handler@v1", "test")
-                    .endpoints(vec![BlockEndpoint::get("/b/reset/{token}")])
+                BlockInfo::new("test-org/reset", "0.0.1", "http-handler@v1", "test").endpoints(
+                    vec![
+                        BlockEndpoint::get("/b/reset/{token}"),
+                        BlockEndpoint::get("/b/réservé/{id}"),
+                    ],
+                )
             }
 
             async fn handle(&self, _: &dyn Context, msg: Message, _: InputStream) -> OutputStream {
@@ -543,6 +575,26 @@ mod tests {
             );
             let text = String::from_utf8(resp.body).expect("utf-8");
             assert!(!text.contains("T0KEN") && !text.contains("SHARE"), "{text}");
+        }
+
+        /// Configured paths and declared templates may be written either way:
+        /// both are compared in the one spelling request paths have, and a
+        /// template is counted as its block declares it.
+        #[tokio::test]
+        async fn paths_are_compared_in_one_spelling() {
+            let config = json!({ "stats_path": "/my stats", "monitoring_path": "/%6Donitoring" });
+            let wafer = wafer(Some(config)).await;
+            assert!(matches!(
+                request(&wafer, "/b/r%C3%A9serv%C3%A9/7", &[]).await,
+                Err(TerminalNotResponse::Continue(_))
+            ));
+            for path in ["/my%20stats", "/monitoring"] {
+                let resp = request(&wafer, path, &[("auth.user_roles", "admin")])
+                    .await
+                    .unwrap_or_else(|e| panic!("{path} serves the stats: {e:?}"));
+                let body: serde_json::Value = serde_json::from_slice(&resp.body).expect("JSON");
+                assert_eq!(body["routes"], json!({ "/b/réservé/{id}": 1 }), "{path}");
+            }
         }
     }
 }
