@@ -4,6 +4,9 @@
 //!
 //! The client writes the request line byte for byte. An HTTP client library
 //! would resolve and re-encode the path before sending it.
+//!
+//! One test runs the flow with messages of its own instead, as an embedding
+//! host does.
 
 use std::{
     net::SocketAddr,
@@ -20,7 +23,7 @@ use tokio::{
 use wafer_block::{
     response::ok_json,
     streams::{input::InputStream, output::OutputStream},
-    Block, BlockInfo, Context, Message,
+    Block, BlockInfo, Context, ErrorCode, Message, WaferError,
 };
 // Linked for their `register_static_block!` entries: the runtime registers
 // the listener, the router and the web block from them.
@@ -231,6 +234,24 @@ impl Site {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// Run the flow with a message written here instead of by the listener,
+    /// with `path` as its `req.resource`: the body, or the error's code.
+    async fn run(&self, path: &str) -> Result<String, ErrorCode> {
+        let mut msg = Message::new(format!("GET:{path}"));
+        msg.set_meta("req.action", "retrieve");
+        msg.set_meta("req.resource", path);
+        let output = self
+            .wafer
+            .run("test/site", msg, InputStream::empty())
+            .await
+            .collect_buffered()
+            .await;
+        match output {
+            Ok(response) => Ok(String::from_utf8(response.body).expect("a text body")),
+            Err(terminal) => Err(WaferError::from(terminal).code),
+        }
+    }
+
     async fn stop(self) {
         self.wafer.shutdown().await;
     }
@@ -349,6 +370,41 @@ async fn a_deep_link_gets_the_index_of_a_single_page_site() {
                 Some(page) => assert_eq!((status, body.as_str()), (200, page), "{web} {sent}"),
                 None => assert_eq!(status, 404, "{web} {sent}: {body}"),
             }
+        }
+        site.stop().await;
+    }
+}
+
+/// A host that writes the message itself writes the path in its one spelling.
+/// That one reaches the path's route. Another one names no file, with
+/// `web_spa` or without.
+#[tokio::test]
+async fn a_message_written_by_hand_has_the_path_in_its_one_spelling() {
+    for web in [json!({}), json!({ "web_spa": true })] {
+        let site = Site::start(web.clone()).await;
+        let mut served = Vec::new();
+        for path in [
+            "/%70rivate/x.txt",
+            "/a/%2e%2e/private/x.txt",
+            "/a/../private/x.txt",
+            "//private/x.txt",
+            "/priv%c3%a9/x.txt",
+        ] {
+            let answer = site.run(path).await;
+            if answer != Err(ErrorCode::NotFound) {
+                served.push((path, answer));
+            }
+        }
+        assert!(served.is_empty(), "{web}: {served:#?}");
+
+        for path in ["/private/x.txt", "/priv%C3%A9/x.txt"] {
+            let body = site
+                .run(path)
+                .await
+                .unwrap_or_else(|code| panic!("{web} {path}: {code:?}"));
+            let seen: Value = serde_json::from_str(&body)
+                .unwrap_or_else(|_| panic!("{web} {path} did not reach the handler: {body}"));
+            assert_eq!(seen["req.resource"], path, "{web}");
         }
         site.stop().await;
     }

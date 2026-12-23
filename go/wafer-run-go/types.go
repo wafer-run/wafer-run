@@ -27,6 +27,17 @@ type MetaEntry struct {
 // Message flows through the flow. It carries a kind identifier and metadata;
 // the body travels separately as an input stream, and Wafer.Run dispatches
 // with an empty one.
+//
+// A request path goes into the "req.resource" entry, in its one spelling:
+//   - it starts with "/" and has no empty, "." or ".." segment; a "/" at its
+//     end stays;
+//   - in a segment, ASCII letters, digits and -._~!$&'()+,;=:@ are written
+//     as they are, and every other byte as an escape with capital hex
+//     digits: "/@me" and "/caf%C3%A9", not "/%40me" and "/caf%c3%a9".
+//
+// Routes are compared with that text. Another spelling is not converted: it
+// can miss the route written for the path, and wafer-run/web serves no file
+// for it.
 type Message struct {
 	Kind string      `json:"kind"`
 	Meta []MetaEntry `json:"meta"`

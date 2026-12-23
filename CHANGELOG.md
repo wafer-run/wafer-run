@@ -72,8 +72,17 @@
     it, which diagnostics show.
   - Migrating: a block that compares the path with one that is not in this
     form, and a host that writes `req.resource` itself, passes its own path
-    through `canonical_path`. A reader that wants the path as sent, such as
-    an access log, reads `http.raw_path`.
+    through `canonical_path`. For a host that is not written in Rust,
+    `wafer.h`, the Go SDK's `Message` and the Node addon's `run` say how to
+    write it.
+  - Migrating: a block that takes data out of the path which this form
+    changes reads `http.raw_path`. That is a URL inside the path
+    (`/proxy/https://x` arrives as `/proxy/https:/x`), a key with `//` or a
+    dot segment in it, a segment split at `,`, `;`, `=` or `:` (an escaped
+    one is now the same text) and a signature over the path as sent. A log
+    that shows the path as sent reads it too.
+  - Migrating: a `wafer_block_router::Route` written as a struct literal
+    needs the new field `raw_path`.
 
 - **`wafer-run/web` percent-decodes the request path into the storage key.**
   A file whose name needs escaping in a URL (a space, `#`, `%`, an accent)
@@ -85,6 +94,11 @@
   - A path with a segment that is not UTF-8, or that decodes to a name with a
     `/`, a `\` or a control character in it, names no file. It is answered
     like a file that is not there: the index with `web_spa`, else `NotFound`.
+  - The path is read in the one spelling `canonical_path` gives, which every
+    HTTP adapter writes. One in another spelling is `NotFound`, with
+    `web_spa` too, and so is a message without a path, which got the index.
+    A warning in the log tells the host or block that writes `req.resource`
+    to use that function.
   - Migrating: a stored key that itself contains an escape, such as
     `a%20b`, is now requested as `a%2520b`. Renamed to the plain `a b`, it
     keeps its URL `a%20b`.

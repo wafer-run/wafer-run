@@ -9,6 +9,10 @@ use crate::{
 };
 
 /// Match a message kind pattern against a message kind.
+///
+/// The path of a `METHOD:/path` pattern is matched by [`match_path`], as it
+/// is written: one that may be written in another spelling than request paths
+/// have goes through [`canonical_pattern`] first.
 pub fn matches_pattern(pattern: &str, message_kind: &str) -> bool {
     if pattern.is_empty() || pattern == "*" {
         return true;

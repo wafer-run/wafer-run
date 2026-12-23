@@ -9,8 +9,9 @@
 pub const META_REQ_ACTION: &str = "req.action";
 /// Request resource path (e.g. `/orgs/123`). For an HTTP request it is in the
 /// one spelling [`crate::http_codec::canonical_path`] gives a path, which is
-/// what routes are matched against; a block that rewrites it writes it that
-/// way too.
+/// what routes are matched against. A host that writes it itself and a block
+/// that rewrites it write it that way too: `wafer-run/web` serves no file for
+/// another spelling.
 pub const META_REQ_RESOURCE: &str = "req.resource";
 /// Prefix for URL path variables (`req.param.{name}`).
 pub const META_REQ_PARAM_PREFIX: &str = "req.param.";

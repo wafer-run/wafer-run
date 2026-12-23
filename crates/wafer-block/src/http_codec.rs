@@ -75,9 +75,11 @@ pub const META_HTTP_METHOD: &str = "http.method";
 /// Request path in its one spelling (see [`canonical_path`]): the same text
 /// as [`META_REQ_RESOURCE`].
 pub const META_HTTP_PATH: &str = "http.path";
-/// Request path as the transport received it, for logs and diagnostics:
-/// routes match [`META_HTTP_PATH`]. Like [`META_HTTP_RAW_QUERY`], it reaches
-/// a WASM guest unchanged.
+/// Request path as the transport received it. Routes match
+/// [`META_HTTP_PATH`]; this one is for a block that takes data out of the
+/// path which [`canonical_path`] changes, such as an embedded URL or a
+/// signature over the path as sent, and for logs. Like
+/// [`META_HTTP_RAW_QUERY`], it reaches a WASM guest unchanged.
 pub const META_HTTP_RAW_PATH: &str = "http.raw_path";
 /// Raw (undecoded) query string, without the leading `?`.
 pub const META_HTTP_RAW_QUERY: &str = "http.raw_query";
