@@ -925,9 +925,11 @@ mod tests {
             .iter()
             .map(json_to_sql_value)
             .collect::<Vec<_>>();
-        assert_eq!(params.len(), 2);
-        assert_eq!(params[0], SqlValue::Text("active".to_string()));
-        assert_eq!(params[1], SqlValue::Text("pending".to_string()));
+        // The list is one value, its JSON text.
+        assert_eq!(
+            params,
+            [SqlValue::Text(r#"["active","pending"]"#.to_string())]
+        );
     }
 
     #[test]

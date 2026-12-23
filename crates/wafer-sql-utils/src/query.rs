@@ -1,6 +1,6 @@
 use sea_query::{
-    extension::sqlite::SqliteExpr, Asterisk, BinOper, Cond, Expr, ExprTrait, Func, InsertStatement,
-    LikeExpr, Order, Query, SelectStatement, UpdateStatement,
+    Asterisk, BinOper, Cond, Expr, ExprTrait, Func, InsertStatement, LikeExpr, Order, Query,
+    SelectStatement, UpdateStatement,
 };
 use wafer_block::db::{
     ColumnCompareOp, ColumnFilter, Filter, FilterOp, FilterTree, ListOptions, SortField,
@@ -17,8 +17,9 @@ use crate::{ident::DynCol, value::json_to_sea_value, Backend, SqlBuildError};
 /// narrow, never widen (see the inline notes).
 ///
 /// `backend` is the dialect the predicate will be rendered for: most
-/// operators render the same SQL on every backend, but `StartsWith` takes a
-/// different form on each (see its arm in [`predicate_on`]).
+/// operators render the same SQL on every backend, but `In`,
+/// `ContainsIgnoreCase` and `StartsWith` take a different form on each (see
+/// their arms in [`predicate_on`]).
 pub(crate) fn leaf_expr(filter: &Filter, backend: Backend) -> Expr {
     predicate_on(Expr::col(DynCol(filter.field.clone())), filter, backend)
 }
@@ -33,38 +34,54 @@ pub(crate) fn predicate_on(left: Expr, filter: &Filter, backend: Backend) -> Exp
     match filter.operator {
         FilterOp::IsNull => col.is_null(),
         FilterOp::IsNotNull => col.is_not_null(),
-        FilterOp::In => {
-            if let serde_json::Value::Array(arr) = &filter.value {
+        FilterOp::In => match (&filter.value, backend) {
+            // The whole list is one bound value, its JSON text: D1 takes 100
+            // bound values in a statement, and a list may be longer.
+            // `json_each` answers a row per element. The unary `+` must stay:
+            // `value` itself is a column, and comparing a TEXT `col` with it
+            // converts neither side, so a number in the list would find no
+            // text. `+value` is an expression, and takes `col`'s affinity as
+            // a bound value does.
+            (serde_json::Value::Array(_), Backend::Sqlite) => Expr::cust_with_exprs(
+                "? IN (SELECT +value FROM json_each(?))",
+                [col, Expr::val(filter.value.to_string())],
+            ),
+            (serde_json::Value::Array(arr), Backend::Postgres) => {
                 let values: Vec<sea_query::Value> = arr.iter().map(json_to_sea_value).collect();
                 col.is_in(values)
-            } else {
-                // Fail-safe: an `In` filter whose value isn't a JSON array
-                // is malformed input. Emit an always-false predicate rather
-                // than dropping the filter — narrowing the result set to
-                // nothing is safe; widening it (by skipping the predicate)
-                // would leak rows the caller meant to exclude.
-                Expr::cust("1=0")
             }
-        }
+            // Fail-safe: an `In` filter whose value isn't a JSON array is
+            // malformed input. Emit an always-false predicate rather than
+            // dropping the filter — narrowing the result set to nothing is
+            // safe; widening it (by skipping the predicate) would leak rows
+            // the caller meant to exclude.
+            _ => Expr::cust("1=0"),
+        },
         FilterOp::Equal => col.eq(json_to_sea_value(&filter.value)),
         FilterOp::NotEqual => col.ne(json_to_sea_value(&filter.value)),
         FilterOp::GreaterThan => col.gt(json_to_sea_value(&filter.value)),
         FilterOp::GreaterEqual => col.gte(json_to_sea_value(&filter.value)),
         FilterOp::LessThan => col.lt(json_to_sea_value(&filter.value)),
         FilterOp::LessEqual => col.lte(json_to_sea_value(&filter.value)),
-        FilterOp::ContainsIgnoreCase => match filter.value.as_str() {
+        // Every character of the text is literal. Case: both sides go through
+        // the same SQL `LOWER`, so whatever a backend folds, it folds on both
+        // (ASCII on SQLite/D1, the locale's letters on Postgres). Lowering
+        // the text here instead would fold by Rust's rules, which match
+        // neither backend's.
+        FilterOp::ContainsIgnoreCase => match (filter.value.as_str(), backend) {
+            // `instr` searches for the text as it is, whatever its length; a
+            // `LIKE` pattern would need escapes, and D1 takes 50 bytes of one.
+            // It answers the 1-based position, 1 for an empty text, 0 for
+            // none and NULL for a NULL `col`.
+            (Some(text), Backend::Sqlite) => {
+                Expr::cust_with_exprs("instr(lower(?), lower(?)) > 0", [col, Expr::val(text)])
+            }
             // `LOWER(col) LIKE LOWER(?) ESCAPE '\'` with the bound pattern
-            // `%<text, LIKE-escaped>%`. The escape makes every character of
-            // `text` literal. Case: plain LIKE folds ASCII on SQLite/D1 and
-            // nothing on Postgres, so both sides go through the same SQL
-            // `LOWER` — whatever a backend folds, it folds on both sides
-            // (ASCII on SQLite/D1, the locale's letters on Postgres). Lowering
-            // `text` here instead would fold by Rust's rules, which match
-            // neither backend's. sea-query's `LikeExpr` only carries a string
-            // pattern, so the `pattern ESCAPE char` operand it builds is
-            // assembled here around `LOWER(pattern)`; the query builder
+            // `%<text, LIKE-escaped>%`. sea-query's `LikeExpr` only carries a
+            // string pattern, so the `pattern ESCAPE char` operand it builds
+            // is assembled here around `LOWER(pattern)`; the query builder
             // renders it exactly as it renders a `LikeExpr` with an escape.
-            Some(text) => {
+            (Some(text), Backend::Postgres) => {
                 let pattern = Func::lower(Expr::val(format!("%{}%", escape_like(text))));
                 let escaped = Expr::Binary(
                     Box::new(pattern.into()),
@@ -74,35 +91,31 @@ pub(crate) fn predicate_on(left: Expr, filter: &Filter, backend: Backend) -> Exp
                 Expr::expr(Func::lower(col)).binary(BinOper::Like, escaped)
             }
             // Fail-safe, as for `Like`: a non-string value matches nothing.
-            None => Expr::cust("1=0"),
+            (None, _) => Expr::cust("1=0"),
         },
         FilterOp::StartsWith => match filter.value.as_str() {
             // A case-sensitive, literal prefix, in the form each planner can
             // serve from an index on `col`:
-            // - SQLite/D1: `col GLOB ?` binding `<text, GLOB-escaped>*`. GLOB
-            //   compares characters exactly (plain LIKE ignores ASCII case
-            //   there, and `PRAGMA case_sensitive_like` is per connection),
-            //   and SQLite's LIKE/GLOB optimisation turns the literal head of
-            //   the pattern into a range scan on an index with the default
-            //   BINARY collation. A range `col >= ? AND col < ?` would work
-            //   on SQLite too, but needs a computed upper bound and is wrong
-            //   under a PostgreSQL locale collation.
+            // - SQLite/D1: the range from the prefix up to the first text
+            //   above every text that starts with it (see
+            //   [`starts_with_on_sqlite`]).
             // - PostgreSQL: `col LIKE ? ESCAPE '\'` binding
-            //   `<text, LIKE-escaped>%`. PostgreSQL's LIKE is case-sensitive.
+            //   `<text, LIKE-escaped>%`. PostgreSQL's LIKE is case-sensitive,
+            //   and a locale collation does not order text by its characters,
+            //   so a range would find other rows there.
             //   A custom plan, made for the bound pattern, turns its fixed
             //   prefix into an index range on an index with
             //   `text_pattern_ops` or the `C` collation. A generic plan
             //   cannot see the pattern and gets no range on `col`; under
             //   `plan_cache_mode = auto` a prepared statement may switch to
             //   one after its fifth execution.
-            // An empty `text` is the pattern `*` / `%`, which starts with a
-            // wildcard: every non-NULL row matches, with no index range on
-            // `col` (SQLite's optimisation needs a literal head).
+            // An empty `text` matches every non-NULL row, so it narrows
+            // nothing on either.
             // A NUL cannot be matched: PostgreSQL text cannot hold one, and
-            // SQLite's GLOB stops reading a pattern at the first NUL, which
-            // would cut the trailing `*` off. Such a value matches nothing.
+            // SQLite's `length` counts the characters before the first. Such
+            // a value matches nothing.
             Some(text) if !text.contains('\0') => match backend {
-                Backend::Sqlite => col.glob(Expr::val(format!("{}*", escape_glob(text)))),
+                Backend::Sqlite => starts_with_on_sqlite(col, text),
                 Backend::Postgres => {
                     col.like(LikeExpr::new(format!("{}%", escape_like(text))).escape('\\'))
                 }
@@ -117,8 +130,7 @@ pub(crate) fn predicate_on(left: Expr, filter: &Filter, backend: Backend) -> Exp
                 // backslash-escaped wildcards (`\%`, `\_`, `\\`) render as
                 // inert literal backslashes and the escaping silently does
                 // nothing. `\` is one well-defined escape char on both
-                // backends — mirrors `vector::build_list_meta_tables`, which
-                // appends the same `ESCAPE '\'` by hand for its raw-SQL path.
+                // backends.
                 col.like(LikeExpr::new(pattern).escape('\\'))
             } else {
                 // Fail-safe: a `Like` filter whose value isn't a JSON
@@ -145,22 +157,49 @@ fn escape_like(text: &str) -> String {
     out
 }
 
-/// `text` with every GLOB metacharacter — `*`, `?` and `[` — wrapped in a
-/// one-character class (`[*]`, `[?]`, `[[]`), so each matches only itself.
-/// SQLite's GLOB has no escape character; `]` outside a class is already
-/// literal.
-fn escape_glob(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if matches!(c, '*' | '?' | '[') {
-            out.push('[');
-            out.push(c);
-            out.push(']');
-        } else {
-            out.push(c);
+/// `col` starts with `prefix`, case significant, on SQLite and D1:
+///
+/// ```sql
+/// col >= ? COLLATE BINARY AND col < ? COLLATE BINARY
+/// AND substr(col, 1, length(?)) = ? COLLATE BINARY
+/// ```
+///
+/// The two bounds are `prefix` and its [`prefix_upper_bound`] (with none, the
+/// `<` is left out): a range an index on `col` with the default `BINARY`
+/// collation serves. On a column of texts the range alone is exact. `substr`
+/// is for what else a SQLite column may hold: a number or a `BLOB` can lie
+/// inside the range without starting with `prefix`. `COLLATE BINARY` keeps
+/// letter case significant on a column declared `NOCASE`.
+fn starts_with_on_sqlite(col: Expr, prefix: &str) -> Expr {
+    let mut sql = String::from("? >= ? COLLATE BINARY");
+    let mut operands = vec![col.clone(), Expr::val(prefix)];
+    if let Some(above) = prefix_upper_bound(prefix) {
+        sql.push_str(" AND ? < ? COLLATE BINARY");
+        operands.extend([col.clone(), Expr::val(above)]);
+    }
+    sql.push_str(" AND substr(?, 1, length(?)) = ? COLLATE BINARY");
+    operands.extend([col, Expr::val(prefix), Expr::val(prefix)]);
+    Expr::cust_with_exprs(sql, operands)
+}
+
+/// The smallest text above every text that starts with `prefix`, in the
+/// order of SQLite's `BINARY` collation (by code point, for UTF-8), or `None`
+/// when no text is above them all.
+///
+/// That is `prefix` with its last character raised by one code point.
+/// `U+10FFFF` is the last code point, so a trailing one is dropped and the
+/// character before it raised: the first text above every one that starts
+/// with `a` and `U+10FFFF` is `b`.
+pub(crate) fn prefix_upper_bound(prefix: &str) -> Option<String> {
+    let mut bound = prefix.to_string();
+    while let Some(last) = bound.pop() {
+        // A range of `char` steps over the surrogates, which no text holds.
+        if let Some(raised) = (last..=char::MAX).nth(1) {
+            bound.push(raised);
+            return Some(bound);
         }
     }
-    out
+    None
 }
 
 /// Render one [`ColumnFilter`] leaf — `field <op> column` — to a sea-query
@@ -939,18 +978,41 @@ mod tests {
             operator: FilterOp::In,
             value: serde_json::json!("active"),
         }];
-        let cond = build_condition(&filters, Backend::Sqlite)
-            .expect("non-empty filters yield a condition");
-        let stmt = build_delete_where_with(cond);
-        assert!(
-            stmt.contains("1 = 0") || stmt.contains("1=0"),
-            "expected always-false predicate, got: {stmt}"
+        for backend in [Backend::Sqlite, Backend::Postgres] {
+            let stmt = build_delete_where("t", &filters, backend);
+            assert_eq!(stmt.sql, r#"DELETE FROM "t" WHERE 1=0"#, "{backend:?}");
+            // The malformed filter's value must not leak into bindings either.
+            assert!(stmt.values.is_empty(), "{backend:?}: {:?}", stmt.values);
+        }
+    }
+
+    /// A list of any length is one bound value on SQLite and D1, and one per
+    /// element on Postgres.
+    #[test]
+    fn in_filter_binds_the_whole_list_once_on_sqlite() {
+        let filters = vec![Filter {
+            field: "status".into(),
+            operator: FilterOp::In,
+            value: serde_json::json!(["it's \"new\"", 7, null]),
+        }];
+        let stmt = build_delete_where("t", &filters, Backend::Sqlite);
+        assert_eq!(
+            stmt.sql,
+            r#"DELETE FROM "t" WHERE "status" IN (SELECT +value FROM json_each(?))"#
         );
-        // The malformed filter's value must not leak into bindings either.
-        assert!(
-            !stmt.contains("active"),
-            "malformed In value must not become a binding/literal: {stmt}"
+        assert_eq!(
+            stmt.values,
+            vec![sea_query::Value::from(
+                r#"["it's \"new\"",7,null]"#.to_string()
+            )]
         );
+
+        let stmt = build_delete_where("t", &filters, Backend::Postgres);
+        assert_eq!(
+            stmt.sql,
+            r#"DELETE FROM "t" WHERE "status" IN ($1, $2, $3)"#
+        );
+        assert_eq!(stmt.values.len(), 3);
     }
 
     #[test]
@@ -1056,15 +1118,15 @@ mod tests {
     }
 
     #[test]
-    fn contains_ignore_case_lowers_both_sides_under_an_escape_clause() {
+    fn contains_ignore_case_lowers_both_sides_on_each_backend() {
         // Both sides go through the same SQL `LOWER`, so whatever a backend
-        // folds it folds on both sides; the pattern is bound, never inlined.
+        // folds it folds on both sides; the text is bound, never inlined.
         let (sql, values) = render_contains(serde_json::json!("A_b"), Backend::Sqlite);
-        assert!(
-            sql.contains(r#"LOWER("email") LIKE LOWER(?) ESCAPE '\'"#),
-            "SQLite: {sql}"
+        assert_eq!(
+            sql,
+            r#"DELETE FROM "t" WHERE instr(lower("email"), lower(?)) > 0"#
         );
-        assert_eq!(values, vec![sea_query::Value::from(r"%A\_b%".to_string())]);
+        assert_eq!(values, vec![sea_query::Value::from("A_b".to_string())]);
 
         let (sql, values) = render_contains(serde_json::json!("A_b"), Backend::Postgres);
         assert!(
@@ -1075,9 +1137,13 @@ mod tests {
     }
 
     #[test]
-    fn contains_ignore_case_escapes_every_like_metacharacter() {
-        // `%`, `_` and the escape character itself are literal text.
-        let (_, values) = render_contains(serde_json::json!(r"100%_\x"), Backend::Sqlite);
+    fn contains_ignore_case_searches_for_like_metacharacters_as_text() {
+        // `%`, `_` and the escape character itself are literal text: SQLite
+        // binds them as they are, Postgres escaped inside its pattern.
+        let text = r"100%_\x";
+        let (_, values) = render_contains(serde_json::json!(text), Backend::Sqlite);
+        assert_eq!(values, vec![sea_query::Value::from(text.to_string())]);
+        let (_, values) = render_contains(serde_json::json!(text), Backend::Postgres);
         assert_eq!(
             values,
             vec![sea_query::Value::from(r"%100\%\_\\x%".to_string())]
@@ -1086,10 +1152,11 @@ mod tests {
 
     #[test]
     fn contains_ignore_case_with_non_string_value_matches_nothing() {
-        let (sql, values) = render_contains(serde_json::json!(42), Backend::Sqlite);
-        assert!(sql.contains("1=0") || sql.contains("1 = 0"), "{sql}");
-        assert!(!sql.to_uppercase().contains("LIKE"), "{sql}");
-        assert!(values.is_empty(), "{values:?}");
+        for backend in [Backend::Sqlite, Backend::Postgres] {
+            let (sql, values) = render_contains(serde_json::json!(42), backend);
+            assert_eq!(sql, r#"DELETE FROM "t" WHERE 1=0"#, "{backend:?}");
+            assert!(values.is_empty(), "{backend:?}: {values:?}");
+        }
     }
 
     fn render_starts_with(
@@ -1108,21 +1175,34 @@ mod tests {
     }
 
     #[test]
-    fn starts_with_renders_glob_on_sqlite_and_like_on_postgres() {
-        // SQLite: GLOB is case-sensitive (LIKE is not), every GLOB
-        // metacharacter in the text sits in a one-character class, and `*`
-        // ends the pattern. LIKE metacharacters are ordinary for GLOB.
-        let (sql, values) = render_starts_with(serde_json::json!(r"a*?[]%_\B"), Backend::Sqlite);
-        assert!(sql.contains(r#""key" GLOB ?"#), "SQLite: {sql}");
-        assert!(!sql.to_uppercase().contains("LIKE"), "SQLite: {sql}");
+    fn starts_with_renders_a_range_on_sqlite_and_like_on_postgres() {
+        // SQLite: the prefix as it is and the text just above everything
+        // that starts with it. No character in either is a wildcard.
+        let text = r"a*?[]%_\B";
+        let (sql, values) = render_starts_with(serde_json::json!(text), Backend::Sqlite);
+        assert_eq!(
+            sql,
+            r#"DELETE FROM "t" WHERE "key" >= ? COLLATE BINARY AND "key" < ? COLLATE BINARY AND substr("key", 1, length(?)) = ? COLLATE BINARY"#
+        );
         assert_eq!(
             values,
-            vec![sea_query::Value::from(r"a[*][?][[]]%_\B*".to_string())]
+            [text, r"a*?[]%_\C", text, text].map(|v| sea_query::Value::from(v.to_string()))
+        );
+
+        // A prefix no text is above has no upper end.
+        let (sql, values) = render_starts_with(serde_json::json!(""), Backend::Sqlite);
+        assert_eq!(
+            sql,
+            r#"DELETE FROM "t" WHERE "key" >= ? COLLATE BINARY AND substr("key", 1, length(?)) = ? COLLATE BINARY"#
+        );
+        assert_eq!(
+            values,
+            ["", "", ""].map(|v| sea_query::Value::from(v.to_string()))
         );
 
         // Postgres: LIKE is case-sensitive; LIKE metacharacters are escaped
-        // and `%` ends the pattern. GLOB metacharacters are ordinary for LIKE.
-        let (sql, values) = render_starts_with(serde_json::json!(r"a*?[]%_\B"), Backend::Postgres);
+        // and `%` ends the pattern. `*`, `?` and `[` are ordinary for LIKE.
+        let (sql, values) = render_starts_with(serde_json::json!(text), Backend::Postgres);
         assert!(
             sql.contains(r#""key" LIKE $1 ESCAPE E'\\'"#),
             "Postgres: {sql}"
@@ -1131,6 +1211,93 @@ mod tests {
             values,
             vec![sea_query::Value::from(r"a*?[]\%\_\\B%".to_string())]
         );
+    }
+
+    #[test]
+    fn prefix_upper_bound_is_the_first_text_above_every_match() {
+        for (prefix, bound) in [
+            ("a/b", Some("a/c")),
+            ("aZ", Some("a[")),
+            // No text holds a surrogate, so U+E000 is next after U+D7FF.
+            ("x\u{D7FF}", Some("x\u{E000}")),
+            // Nothing is above U+10FFFF, so the character before it is raised.
+            ("a\u{10FFFF}", Some("b")),
+            ("\u{10FFFF}", None),
+            ("", None),
+        ] {
+            assert_eq!(prefix_upper_bound(prefix).as_deref(), bound, "{prefix:?}");
+        }
+    }
+
+    /// `stmt`'s parameters, all of them texts, as SQLite binds them.
+    fn text_params(stmt: &crate::Statement) -> Vec<String> {
+        stmt.values
+            .iter()
+            .map(|v| match v {
+                sea_query::Value::String(Some(s)) => s.clone(),
+                other => panic!("only string bindings expected: {other:?}"),
+            })
+            .collect()
+    }
+
+    /// Prefixes run on a real SQLite engine: every character is literal, case
+    /// is significant whatever the column's collation, and the upper end of
+    /// the range cuts off nothing that starts with the prefix.
+    #[test]
+    fn starts_with_on_sqlite_finds_exactly_the_texts_with_the_prefix() {
+        // (column type, prefix, the texts in the column, the ones found)
+        let cases: [(&str, &str, &[&str], &[&str]); 7] = [
+            ("TEXT", "a*", &["a*", "a*b", "ab", "a+b"], &["a*", "a*b"]),
+            ("TEXT", "[ab]", &["[ab]/x", "[ab", "a", "b]"], &["[ab]/x"]),
+            ("TEXT", "a_", &["a_", "a_b", "axb", "a`"], &["a_", "a_b"]),
+            (
+                "TEXT",
+                "a\u{10FFFF}",
+                &["a\u{10FFFF}", "a\u{10FFFF}\u{10FFFF}z", "a\u{10FFFE}z", "b"],
+                &["a\u{10FFFF}", "a\u{10FFFF}\u{10FFFF}z"],
+            ),
+            (
+                "TEXT",
+                "\u{10FFFF}",
+                &["\u{10FFFF}a", "\u{10FFFE}", "z"],
+                &["\u{10FFFF}a"],
+            ),
+            (
+                "TEXT",
+                "x\u{D7FF}",
+                &["x\u{D7FF}1", "x\u{D7FE}1", "x\u{E000}"],
+                &["x\u{D7FF}1"],
+            ),
+            ("TEXT COLLATE NOCASE", "aZ", &["aZ1", "az1"], &["aZ1"]),
+        ];
+        for (column_type, prefix, texts, found) in cases {
+            let conn = rusqlite::Connection::open_in_memory().unwrap();
+            conn.execute_batch(&format!("CREATE TABLE t (key {column_type})"))
+                .unwrap();
+            for text in texts {
+                conn.execute("INSERT INTO t (key) VALUES (?1)", [text])
+                    .unwrap();
+            }
+            let opts = ListOptions {
+                filters: vec![Filter {
+                    field: "key".into(),
+                    operator: FilterOp::StartsWith,
+                    value: serde_json::json!(prefix),
+                }],
+                ..sorted(&[("key", false)], None, 0)
+            };
+            let stmt = build_select("t", &opts, &[], Backend::Sqlite).expect("renders");
+            let keys: Vec<String> = conn
+                .prepare(&stmt.sql)
+                .unwrap()
+                .query_map(rusqlite::params_from_iter(text_params(&stmt)), |row| {
+                    row.get(0)
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert_eq!(keys, found, "{prefix:?} on {column_type}");
+        }
     }
 
     #[test]
@@ -1144,12 +1311,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn starts_with_on_sqlite_is_served_by_an_index_range() {
-        // The point of GLOB over `substr(key, 1, n) = ?`: SQLite's LIKE/GLOB
-        // optimisation turns the bound pattern's literal head into a range
-        // on an index with the default BINARY collation — the same plan a
-        // literal pattern gets.
+    /// The plan SQLite makes for listing `filters` from a table `t` keyed by
+    /// `id`, with an index on `(bucket, key)`.
+    fn sqlite_plan(filters: Vec<Filter>) -> Vec<String> {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE t (id TEXT PRIMARY KEY, bucket TEXT, key TEXT);
@@ -1157,44 +1321,60 @@ mod tests {
         )
         .unwrap();
         let opts = ListOptions {
-            filters: vec![
-                Filter {
-                    field: "bucket".into(),
-                    operator: FilterOp::Equal,
-                    value: serde_json::json!("b1"),
-                },
-                Filter {
-                    field: "key".into(),
-                    operator: FilterOp::StartsWith,
-                    value: serde_json::json!("photos/2026"),
-                },
-            ],
+            filters,
             ..Default::default()
         };
         let stmt = build_select("t", &opts, &["id"], Backend::Sqlite).expect("renders");
-        let params: Vec<String> = stmt
-            .values
-            .iter()
-            .map(|v| match v {
-                sea_query::Value::String(Some(s)) => s.to_string(),
-                other => panic!("only string bindings expected: {other:?}"),
-            })
-            .collect();
-        let plan: Vec<String> = conn
+        let plan = conn
             .prepare(&format!("EXPLAIN QUERY PLAN {}", stmt.sql))
             .unwrap()
-            .query_map(rusqlite::params_from_iter(params.iter()), |row| {
+            .query_map(rusqlite::params_from_iter(text_params(&stmt)), |row| {
                 row.get::<_, String>(3)
             })
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
+        plan
+    }
+
+    #[test]
+    fn starts_with_on_sqlite_is_served_by_an_index_range() {
+        // The point of the two bounds over `substr(key, 1, n) = ?` alone:
+        // SQLite walks only the part of an index with the default BINARY
+        // collation that lies between them.
+        let plan = sqlite_plan(vec![
+            Filter {
+                field: "bucket".into(),
+                operator: FilterOp::Equal,
+                value: serde_json::json!("b1"),
+            },
+            Filter {
+                field: "key".into(),
+                operator: FilterOp::StartsWith,
+                value: serde_json::json!("photos/2026"),
+            },
+        ]);
         assert!(
             plan.iter().any(
                 |step| step.contains("USING INDEX t_bucket_key (bucket=? AND key>? AND key<?)")
             ),
-            "the prefix must be an index range: {plan:?}\n{}",
-            stmt.sql
+            "the prefix must be an index range: {plan:?}"
+        );
+    }
+
+    #[test]
+    fn in_on_sqlite_looks_each_value_up_in_an_index() {
+        // The list is a subquery, read once; each value it gives is then one
+        // search of the index, not a comparison against every row.
+        let plan = sqlite_plan(vec![Filter {
+            field: "id".into(),
+            operator: FilterOp::In,
+            value: serde_json::json!(["a", "b"]),
+        }]);
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("SEARCH t USING INDEX") && step.contains("(id=?)")),
+            "each value must be an index search: {plan:?}"
         );
     }
 

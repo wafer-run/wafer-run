@@ -1,7 +1,7 @@
 ### query / select_every_filter_sorted_paged [sqlite]
-sql: SELECT * FROM "users" WHERE "status" = ? AND "kind" <> ? AND "score" > ? AND "score" >= ? AND "ratio" < ? AND "ratio" <= ? AND "name" LIKE ? ESCAPE '\' AND LOWER("email") LIKE LOWER(?) ESCAPE '\' AND ("path" GLOB ?) AND "tier" IN (?, ?, ?) AND "deleted_at" IS NULL AND "verified_at" IS NOT NULL AND "enabled" = ? AND "note" = ? ORDER BY "created_at" DESC, "name" ASC, "id" ASC LIMIT ? OFFSET ?
-params: ["active","bot",10,-3,0.75,1,"a%_b","%Ex\\_ample\\%%","/a_b%*","free","pro",3,true,"it's \"quoted\"",25,50]
-kinds: [String, String, BigInt, BigInt, Double, BigInt, String, String, String, String, String, BigInt, Bool, String, BigUnsigned, BigUnsigned]
+sql: SELECT * FROM "users" WHERE "status" = ? AND "kind" <> ? AND "score" > ? AND "score" >= ? AND "ratio" < ? AND "ratio" <= ? AND "name" LIKE ? ESCAPE '\' AND (instr(lower("email"), lower(?)) > 0) AND ("path" >= ? COLLATE BINARY AND "path" < ? COLLATE BINARY AND substr("path", 1, length(?)) = ? COLLATE BINARY) AND ("tier" IN (SELECT +value FROM json_each(?))) AND "deleted_at" IS NULL AND "verified_at" IS NOT NULL AND "enabled" = ? AND "note" = ? ORDER BY "created_at" DESC, "name" ASC, "id" ASC LIMIT ? OFFSET ?
+params: ["active","bot",10,-3,0.75,1,"a%_b","Ex_ample%","/a_b%","/a_b&","/a_b%","/a_b%","[\"free\",\"pro\",3]",true,"it's \"quoted\"",25,50]
+kinds: [String, String, BigInt, BigInt, Double, BigInt, String, String, String, String, String, String, String, Bool, String, BigUnsigned, BigUnsigned]
 collection: users
 
 ### query / select_unsorted_unique_key [sqlite]
@@ -29,9 +29,9 @@ kinds: []
 collection: users
 
 ### query / select_with_condition [sqlite]
-sql: SELECT * FROM "users" WHERE "org_id" = ? AND "org_id" = ? AND ("status" IN (?, ?) OR ("score" > ? AND "used" < "quota") OR "deleted_at" IS NULL)
-params: ["o1","o1","a","b",5]
-kinds: [String, String, String, String, BigInt]
+sql: SELECT * FROM "users" WHERE "org_id" = ? AND "org_id" = ? AND (("status" IN (SELECT +value FROM json_each(?))) OR ("score" > ? AND "used" < "quota") OR "deleted_at" IS NULL)
+params: ["o1","o1","[\"a\",\"b\"]",5]
+kinds: [String, String, String, BigInt]
 collection: users
 
 ### query / select_columns [sqlite]
@@ -74,9 +74,9 @@ kinds: [String, BigInt, String]
 collection: users
 
 ### query / update_where [sqlite]
-sql: UPDATE "users" SET "name" = ?, "count" = ? WHERE "status" = ? AND "kind" <> ? AND "score" > ? AND "score" >= ? AND "ratio" < ? AND "ratio" <= ? AND "name" LIKE ? ESCAPE '\' AND LOWER("email") LIKE LOWER(?) ESCAPE '\' AND ("path" GLOB ?) AND "tier" IN (?, ?, ?) AND "deleted_at" IS NULL AND "verified_at" IS NOT NULL AND "enabled" = ? AND "note" = ?
-params: ["Ann",42,"active","bot",10,-3,0.75,1,"a%_b","%Ex\\_ample\\%%","/a_b%*","free","pro",3,true,"it's \"quoted\""]
-kinds: [String, BigInt, String, String, BigInt, BigInt, Double, BigInt, String, String, String, String, String, BigInt, Bool, String]
+sql: UPDATE "users" SET "name" = ?, "count" = ? WHERE "status" = ? AND "kind" <> ? AND "score" > ? AND "score" >= ? AND "ratio" < ? AND "ratio" <= ? AND "name" LIKE ? ESCAPE '\' AND (instr(lower("email"), lower(?)) > 0) AND ("path" >= ? COLLATE BINARY AND "path" < ? COLLATE BINARY AND substr("path", 1, length(?)) = ? COLLATE BINARY) AND ("tier" IN (SELECT +value FROM json_each(?))) AND "deleted_at" IS NULL AND "verified_at" IS NOT NULL AND "enabled" = ? AND "note" = ?
+params: ["Ann",42,"active","bot",10,-3,0.75,1,"a%_b","Ex_ample%","/a_b%","/a_b&","/a_b%","/a_b%","[\"free\",\"pro\",3]",true,"it's \"quoted\""]
+kinds: [String, BigInt, String, String, BigInt, BigInt, Double, BigInt, String, String, String, String, String, String, String, Bool, String]
 collection: users
 
 ### query / increment_field_where [sqlite]
@@ -92,9 +92,9 @@ kinds: [String]
 collection: users
 
 ### query / delete_where [sqlite]
-sql: DELETE FROM "users" WHERE "status" = ? AND "kind" <> ? AND "score" > ? AND "score" >= ? AND "ratio" < ? AND "ratio" <= ? AND "name" LIKE ? ESCAPE '\' AND LOWER("email") LIKE LOWER(?) ESCAPE '\' AND ("path" GLOB ?) AND "tier" IN (?, ?, ?) AND "deleted_at" IS NULL AND "verified_at" IS NOT NULL AND "enabled" = ? AND "note" = ?
-params: ["active","bot",10,-3,0.75,1,"a%_b","%Ex\\_ample\\%%","/a_b%*","free","pro",3,true,"it's \"quoted\""]
-kinds: [String, String, BigInt, BigInt, Double, BigInt, String, String, String, String, String, BigInt, Bool, String]
+sql: DELETE FROM "users" WHERE "status" = ? AND "kind" <> ? AND "score" > ? AND "score" >= ? AND "ratio" < ? AND "ratio" <= ? AND "name" LIKE ? ESCAPE '\' AND (instr(lower("email"), lower(?)) > 0) AND ("path" >= ? COLLATE BINARY AND "path" < ? COLLATE BINARY AND substr("path", 1, length(?)) = ? COLLATE BINARY) AND ("tier" IN (SELECT +value FROM json_each(?))) AND "deleted_at" IS NULL AND "verified_at" IS NOT NULL AND "enabled" = ? AND "note" = ?
+params: ["active","bot",10,-3,0.75,1,"a%_b","Ex_ample%","/a_b%","/a_b&","/a_b%","/a_b%","[\"free\",\"pro\",3]",true,"it's \"quoted\""]
+kinds: [String, String, BigInt, BigInt, Double, BigInt, String, String, String, String, String, String, String, Bool, String]
 collection: users
 
 ### query / delete_where_no_filters [sqlite]
@@ -110,9 +110,9 @@ kinds: [String, String]
 collection: users
 
 ### aggregate / count [sqlite]
-sql: SELECT COUNT(*) AS "cnt" FROM "events" WHERE "status" = ? AND "kind" <> ? AND "score" > ? AND "score" >= ? AND "ratio" < ? AND "ratio" <= ? AND "name" LIKE ? ESCAPE '\' AND LOWER("email") LIKE LOWER(?) ESCAPE '\' AND ("path" GLOB ?) AND "tier" IN (?, ?, ?) AND "deleted_at" IS NULL AND "verified_at" IS NOT NULL AND "enabled" = ? AND "note" = ?
-params: ["active","bot",10,-3,0.75,1,"a%_b","%Ex\\_ample\\%%","/a_b%*","free","pro",3,true,"it's \"quoted\""]
-kinds: [String, String, BigInt, BigInt, Double, BigInt, String, String, String, String, String, BigInt, Bool, String]
+sql: SELECT COUNT(*) AS "cnt" FROM "events" WHERE "status" = ? AND "kind" <> ? AND "score" > ? AND "score" >= ? AND "ratio" < ? AND "ratio" <= ? AND "name" LIKE ? ESCAPE '\' AND (instr(lower("email"), lower(?)) > 0) AND ("path" >= ? COLLATE BINARY AND "path" < ? COLLATE BINARY AND substr("path", 1, length(?)) = ? COLLATE BINARY) AND ("tier" IN (SELECT +value FROM json_each(?))) AND "deleted_at" IS NULL AND "verified_at" IS NOT NULL AND "enabled" = ? AND "note" = ?
+params: ["active","bot",10,-3,0.75,1,"a%_b","Ex_ample%","/a_b%","/a_b&","/a_b%","/a_b%","[\"free\",\"pro\",3]",true,"it's \"quoted\""]
+kinds: [String, String, BigInt, BigInt, Double, BigInt, String, String, String, String, String, String, String, Bool, String]
 collection: events
 
 ### aggregate / count_unfiltered [sqlite]
@@ -122,9 +122,9 @@ kinds: []
 collection: events
 
 ### aggregate / count_with_condition [sqlite]
-sql: SELECT COUNT(*) AS "cnt" FROM "events" WHERE "status" = ? AND "org_id" = ? AND ("status" IN (?, ?) OR ("score" > ? AND "used" < "quota") OR "deleted_at" IS NULL)
-params: ["active","o1","a","b",5]
-kinds: [String, String, String, String, BigInt]
+sql: SELECT COUNT(*) AS "cnt" FROM "events" WHERE "status" = ? AND "org_id" = ? AND (("status" IN (SELECT +value FROM json_each(?))) OR ("score" > ? AND "used" < "quota") OR "deleted_at" IS NULL)
+params: ["active","o1","[\"a\",\"b\"]",5]
+kinds: [String, String, String, BigInt]
 collection: events
 
 ### aggregate / sum [sqlite]
@@ -250,8 +250,8 @@ sql: SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite
 params: []
 
 ### introspect / list_tables_like [sqlite]
-sql: SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite\_%' ESCAPE '\' AND name NOT LIKE '\_cf\_%' ESCAPE '\' AND name LIKE ?1 ESCAPE '\' ORDER BY name
-params: ["app\\_\\_%"]
+sql: SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite\_%' ESCAPE '\' AND name NOT LIKE '\_cf\_%' ESCAPE '\' AND name >= ?1 AND name < ?2 ORDER BY name
+params: ["app__","app_`"]
 
 ### introspect / table_exists [sqlite]
 sql: SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1) AS present

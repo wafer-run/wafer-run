@@ -171,7 +171,10 @@ pub enum FilterOp {
     LessThan,
     /// `field <= value`.
     LessEqual,
-    /// `field LIKE value` (backend-specific pattern syntax).
+    /// `field LIKE value` (backend-specific pattern syntax). Cloudflare D1
+    /// takes a pattern of at most 50 bytes; a search text or a prefix may be
+    /// longer with [`ContainsIgnoreCase`](Self::ContainsIgnoreCase) and
+    /// [`StartsWith`](Self::StartsWith).
     Like,
     /// `field` contains `value` as a substring, compared character for
     /// character with ASCII letter case ignored: the text search a person
@@ -187,7 +190,8 @@ pub enum FilterOp {
     /// `field` begins with `value`, compared character for character with
     /// case significant: the prefix of a key or path. `field` must be a text
     /// column: PostgreSQL refuses the query on any other type, while SQLite
-    /// and D1 compare the field's text form.
+    /// and D1 run it but order numbers by value, not by their digits, and so
+    /// may leave out a number that begins with `value`.
     ///
     /// `value` is plain text, not a pattern — no character in it is a
     /// wildcard or an escape. Every letter, ASCII or not, must match in the
@@ -197,16 +201,23 @@ pub enum FilterOp {
     /// contains a NUL character, matches no row.
     ///
     /// Each backend gets a form its planner can serve from an index on
-    /// `field` (see `wafer-sql-utils`): SQLite and D1 a `GLOB` (an index with
-    /// the default `BINARY` collation), PostgreSQL a `LIKE` (an index with
-    /// `text_pattern_ops` or the `C` collation, when the statement runs on a
-    /// custom plan made for the bound value; under PostgreSQL's default
-    /// `plan_cache_mode = auto` a prepared statement may switch to a generic
-    /// plan after five executions, which gets no range on `field`). An empty
-    /// `value` gets no index range on any backend: it scans every row the
-    /// other predicates leave.
+    /// `field` (see `wafer-sql-utils`): SQLite and D1 the range of the texts
+    /// that begin with `value` (an index with the default `BINARY`
+    /// collation), PostgreSQL a `LIKE` (an index with `text_pattern_ops` or
+    /// the `C` collation, when the statement runs on a custom plan made for
+    /// the bound value; under PostgreSQL's default `plan_cache_mode = auto` a
+    /// prepared statement may switch to a generic plan after five executions,
+    /// which gets no range on `field`). An empty `value` narrows nothing on
+    /// any backend: the query reads every row the other predicates leave.
     StartsWith,
-    /// `field IN (value…)` where `value` is a JSON array.
+    /// `field IN (value…)` where `value` is a JSON array: `field` equals one
+    /// of its elements. A `null` element equals nothing. An empty array
+    /// matches no row, and neither does a `value` that is not an array.
+    ///
+    /// SQLite and D1 bind the whole array as one value, its JSON text, so it
+    /// may hold more elements than the 100 values D1 binds to a statement. D1
+    /// counts each element as one row read, and takes a JSON text of at most
+    /// 2,000,000 bytes. PostgreSQL binds one value per element.
     In,
     /// `field IS NULL` (ignores `value`).
     IsNull,

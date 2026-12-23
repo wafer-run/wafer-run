@@ -4,6 +4,27 @@
 
 ### Breaking changes
 
+- **On SQLite and Cloudflare D1 the filters `In`, `ContainsIgnoreCase` and
+  `StartsWith` bind their value whole.** A list of more than 100 values, and
+  a search text or prefix of more than 50 bytes, work on D1. A caller that
+  compares the SQL text or its parameters sees the new forms; PostgreSQL's
+  are unchanged.
+  - `In`: `col IN (SELECT +value FROM json_each(?))`, the list bound as its
+    JSON text. A number in the list finds the text that is its digits, as
+    before. D1 counts each element as one row read, and still refuses a list
+    of more than 2,000,000 bytes.
+  - `ContainsIgnoreCase`: `instr(lower(col), lower(?)) > 0`.
+  - `StartsWith`: `col >= ? COLLATE BINARY AND col < ? COLLATE BINARY AND
+    substr(col, 1, length(?)) = ? COLLATE BINARY`, the range of texts that
+    begin with the prefix. It binds the prefix three times and the end of
+    the range once. An index with the default `BINARY` collation serves it,
+    as before. It is for a text column, as it is on PostgreSQL: a column of
+    numbers is no longer compared by its digits.
+  - `introspect::build_list_tables_like` on SQLite: `name >= ?1 AND
+    name < ?2`, so it returns two parameters (one when no text is above
+    every match, as for an empty prefix). Letter case is significant, as it
+    is on PostgreSQL: `App_` does not list `app_users`.
+
 - **Native SQLite's `query_raw` refuses SQL that is not exactly one
   statement** (rusqlite 0.32 -> 0.43, for RUSTSEC-2026-0459 in the bundled
   SQLite). A second statement after the first was run silently dropped

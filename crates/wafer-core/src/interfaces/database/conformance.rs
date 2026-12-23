@@ -227,6 +227,8 @@ async fn reset(svc: &dyn DatabaseService, table: &Table) {
 /// ([`pk_int`]) filling the id of every create path; `count`/`sum` across the full
 /// [`FilterOp`] surface; `ContainsIgnoreCase` text search (`%`, `_` and `\`
 /// literal, ASCII letter case ignored, a non-string value matching nothing);
+/// the `StartsWith` prefix (literal, letter case significant); an `In` list, a
+/// search text and a prefix longer than Cloudflare D1's statement limits;
 /// `list` (filter, sort, limit, offset, projection,
 /// OR-group `filter_tree`, `total_count`, and pages over a tied sort key
 /// ordered by the primary key — single-column, composite, or none);
@@ -265,6 +267,7 @@ pub async fn run_conformance(svc: &dyn DatabaseService) {
     check_count_and_sum(svc).await;
     check_contains_ignore_case(svc).await;
     check_starts_with(svc).await;
+    check_filters_of_any_size(svc).await;
     check_list(svc).await;
     check_list_tiebreak(svc).await;
     check_update_family(svc).await;
@@ -1393,6 +1396,130 @@ async fn check_starts_with(svc: &dyn DatabaseService) {
         matching(serde_json::json!(100)).await,
         Vec::<String>::new(),
         "a value that is not a string matches nothing"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Filter values of any size
+// ---------------------------------------------------------------------------
+
+/// A filter finds its rows whatever the size of its value: a list of 200
+/// values, a search text of 60 bytes and a prefix of 60 bytes. Cloudflare D1
+/// takes 100 bound values in a statement and 50 bytes in a `LIKE` or `GLOB`
+/// pattern; a SQLite service opened with those limits stands in for it.
+///
+/// Also what [`FilterOp::In`] makes of its elements on every backend: a
+/// `NULL` one and a repeated one add nothing, a number finds the text that is
+/// its digits and no other, and an empty list finds no row.
+async fn check_filters_of_any_size(svc: &dyn DatabaseService) {
+    let table = Table {
+        name: "conf_filter_size".to_string(),
+        columns: vec![
+            pk("id"),
+            Column::new("label", DataType::Text).null(),
+            Column::new("created_at", DataType::Text).null(),
+            Column::new("updated_at", DataType::Text).null(),
+        ],
+        indexes: Vec::new(),
+        primary_key: Vec::new(),
+        unique_keys: Vec::new(),
+    };
+    reset(svc, &table).await;
+
+    // 60 bytes each. The rows beside each match differ from it in the 60th
+    // byte alone; `.` sorts right below `/`, and `0` right above it.
+    let text = "Abcdefghij".repeat(6);
+    let prefix = "photos/19/".repeat(6);
+    let labels = [
+        "7".to_string(),
+        "07".to_string(),
+        "x".to_string(),
+        format!("<{text}>"),
+        format!("<{}k>", &text[..59]),
+        format!("{}.cat.png", &prefix[..59]),
+        format!("{prefix}cat.png"),
+        format!("{}0cat.png", &prefix[..59]),
+    ];
+    let id = |i: usize| format!("id-{i:03}");
+    // Every row past the labels leaves `label` NULL.
+    let rows = (0..250)
+        .map(|i| {
+            let mut data = row([("id", serde_json::json!(id(i)))]);
+            if let Some(label) = labels.get(i) {
+                data.insert("label".to_string(), serde_json::json!(label));
+            }
+            data
+        })
+        .collect();
+    svc.create_many("conf_filter_size", rows)
+        .await
+        .expect("create_many of 250 rows");
+
+    let by_id = |field: &str, operator: FilterOp, value: serde_json::Value| ListOptions {
+        filters: vec![filt(field, operator, value)],
+        sort: vec![SortField {
+            field: "id".to_string(),
+            desc: false,
+        }],
+        ..Default::default()
+    };
+
+    let wanted: Vec<String> = (0..200).map(id).collect();
+    let page = svc
+        .list(
+            "conf_filter_size",
+            &ListOptions {
+                limit: Some(50),
+                ..by_id("id", FilterOp::In, serde_json::json!(wanted))
+            },
+        )
+        .await
+        .expect("a list filter of 200 values");
+    assert_eq!(
+        page.records.iter().map(|r| &r.id).collect::<Vec<_>>(),
+        wanted[..50].iter().collect::<Vec<_>>(),
+        "the first page of the 200 rows the list names"
+    );
+    assert_eq!(page.total_count, 200, "every value of the list counts");
+
+    let matching = |operator: FilterOp, value: serde_json::Value| async move {
+        svc.list("conf_filter_size", &by_id("label", operator, value))
+            .await
+            .expect("a filter on the text column")
+            .records
+            .into_iter()
+            .map(|r| r.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        matching(FilterOp::In, serde_json::json!([7, "x", null, "x"])).await,
+        [id(0), id(2)],
+        "`7` finds \"7\" but not \"07\"; NULL and the second \"x\" add nothing"
+    );
+    assert_eq!(
+        matching(FilterOp::In, serde_json::json!([])).await,
+        Vec::<String>::new(),
+        "an empty list finds no row"
+    );
+    let other_case: String = text
+        .chars()
+        .map(|c| {
+            if c.is_ascii_uppercase() {
+                c.to_ascii_lowercase()
+            } else {
+                c.to_ascii_uppercase()
+            }
+        })
+        .collect();
+    assert_eq!(
+        matching(FilterOp::ContainsIgnoreCase, serde_json::json!(other_case)).await,
+        [id(3)],
+        "all 60 letters are searched for, in either case"
+    );
+    assert_eq!(
+        matching(FilterOp::StartsWith, serde_json::json!(prefix)).await,
+        [id(6)],
+        "all 60 bytes of the prefix are compared"
     );
 }
 
