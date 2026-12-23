@@ -2422,6 +2422,14 @@
 
 ### Added
 
+- `wafer_block_sqlite::service::StatementLimits`: the most one statement may
+  ask of SQLite, in bound values, bytes of a `LIKE`/`GLOB` pattern, bytes of
+  one value and bytes of the statement. `StatementLimits::D1` holds
+  Cloudflare D1's documented limits (100, 50, 2,000,000 and 100,000).
+  `SQLiteDatabaseService::open_with_limits` and `open_in_memory_with_limits`
+  open a service that holds its write connection and every reader to them, so
+  a native test refuses what D1 refuses. `open` and `open_in_memory` keep
+  SQLite's own limits.
 - Typed catalog reads for a database browser, so its reads stop going
   through `query_raw`: `database.catalog_tables`, `database.catalog_columns`
   and `database.catalog_row_count` (`ServiceOp::DATABASE_CATALOG_*`, in
