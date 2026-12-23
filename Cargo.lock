@@ -6394,6 +6394,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "chrono",
+ "percent-encoding",
  "tokio",
  "tracing",
  "wafer-block",

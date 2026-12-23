@@ -4,6 +4,20 @@
 
 ### Breaking changes
 
+- **`wafer-run/web` percent-decodes the request path into the storage key.**
+  A file whose name needs escaping in a URL (a space, `#`, `%`, an accent)
+  is served: `/images/My%20Photo.png` serves the key `images/My Photo.png`
+  and `/caf%C3%A9.html` serves `café.html`. The key was the path as the URL
+  spells it.
+  - Each `/`-separated segment is decoded once. A `%` that starts no escape
+    stays a `%`. `web_prefix` is still compared as the URL spells it; the
+    index, `.`, `..` and dotfile rules read the decoded path.
+  - A path is `NotFound`, in SPA mode too, when a segment is not UTF-8 or
+    decodes to a name with a `/`, a `\` or a control character in it.
+  - Migrating: a stored key that itself contains an escape, such as
+    `a%20b`, is now requested as `a%2520b`. Renamed to the plain `a b`, it
+    keeps its URL `a%20b`.
+
 - **Native SQLite's `query_raw` refuses SQL that is not exactly one
   statement** (rusqlite 0.32 -> 0.43, for RUSTSEC-2026-0459 in the bundled
   SQLite). A second statement after the first was run silently dropped

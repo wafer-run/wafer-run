@@ -11,6 +11,7 @@
 
 use std::{path::Path, sync::OnceLock};
 
+use percent_encoding::percent_decode_str;
 use wafer_block::*;
 use wafer_core::clients::storage as store;
 
@@ -50,6 +51,10 @@ enum CacheMode {
 /// HTTP-handler block that serves static files from `wafer-run/storage`
 /// with caching, clean-URL resolution, and optional SPA fallback.
 ///
+/// A file is looked up under the name its URL spells: each `/`-separated
+/// segment of the path is percent-decoded once, so `/My%20Photo.png` serves
+/// `My Photo.png`.
+///
 /// Configure via `add_block_config("wafer-run/web", json!({...}))`:
 ///   - `web_root`: storage folder, relative to this block's own
 ///     `wafer-run/web/` storage namespace (default: "public", i.e.
@@ -84,8 +89,11 @@ impl WebBlock {
     async fn serve_file(ctx: &dyn Context, msg: &Message, config: &WebConfig) -> OutputStream {
         // The prefix is a whole number of path segments: `/docs` serves
         // `/docs` and `/docs/...`, and nothing else — not `/docsecret.txt`,
-        // and not a path outside the prefix at all.
-        let Some(mut req_path) = strip_web_prefix(msg.path(), &config.prefix) else {
+        // and not a path outside the prefix at all. It is compared as the URL
+        // spells it; what follows it names the file, and is decoded.
+        let Some(mut req_path) =
+            strip_web_prefix(msg.path(), &config.prefix).and_then(|rest| decode_path(&rest))
+        else {
             return OutputStream::error(WaferError {
                 code: ErrorCode::NotFound,
                 message: "Not found".to_string(),
@@ -238,6 +246,23 @@ fn normalize_web_prefix(prefix: &str) -> Result<String, WaferError> {
         });
     }
     Ok(prefix.trim_end_matches('/').to_string())
+}
+
+/// The file path that `path`, part of a URL, spells: each `/`-separated
+/// segment percent-decoded once. A `%` that starts no escape is a `%`.
+///
+/// `None` when a segment is not a name this block looks up: bytes that are
+/// not UTF-8, or a name holding a `/`, a `\` or a control character.
+fn decode_path(path: &str) -> Option<String> {
+    let mut names = Vec::new();
+    for segment in path.split('/') {
+        let name = percent_decode_str(segment).decode_utf8().ok()?;
+        if name.contains(['/', '\\']) || name.contains(char::is_control) {
+            return None;
+        }
+        names.push(name);
+    }
+    Some(names.join("/"))
 }
 
 fn clean_path(p: &str) -> String {
@@ -866,5 +891,73 @@ mod tests {
             .await
             .expect_err("a relative prefix can never match a request path");
         assert_eq!(e.code, ErrorCode::InvalidArgument);
+    }
+
+    /// A file is looked up under the name its URL spells: each segment is
+    /// percent-decoded once (`%2520` is the text `%20`), and a `%` that
+    /// starts no escape is a `%`. The `..` rule reads the decoded segments.
+    #[tokio::test]
+    async fn a_percent_encoded_path_asks_storage_for_the_decoded_key() {
+        let block = WebBlock::new();
+        let cases = [
+            ("/images/My%20Photo.png", "images/My Photo.png"),
+            ("/caf%C3%A9.html", "café.html"),
+            ("/a%23b%3F.txt", "a#b?.txt"),
+            ("/100%25.html", "100%.html"),
+            ("/100%.html", "100%.html"),
+            ("/a%2520b.txt", "a%20b.txt"),
+            ("/%2e%2e/x", "x"),
+        ];
+        let mut asked = Vec::new();
+        for (path, _) in cases {
+            let ctx = ScriptedStorageCtx::new(vec![Ok(())]);
+            get(&block, path, &ctx).await.expect("the file is served");
+            asked.push((path, ctx.calls()));
+        }
+        assert_eq!(
+            asked,
+            cases.map(|(path, key)| (path, vec![key.to_string()]))
+        );
+    }
+
+    /// A path that spells no name the block serves is `NotFound` without
+    /// asking storage, not even for the SPA index: a dotfile, a separator or
+    /// a control character inside a segment, bytes that are not UTF-8.
+    #[tokio::test]
+    async fn a_path_that_decodes_to_no_served_name_is_not_found() {
+        let paths = [
+            "/%2Egit/config",
+            "/a%2Fb",
+            "/a%5Cb",
+            "/a%00b",
+            "/a%0Ab",
+            "/%FF",
+        ];
+        for config in ["{}", r#"{"web_spa":true}"#] {
+            let block = init_with(config.as_bytes()).await;
+            let mut answers = Vec::new();
+            for path in paths {
+                let ctx = ScriptedStorageCtx::new(vec![Ok(())]);
+                let answer = get(&block, path, &ctx).await.map_err(|e| e.code);
+                answers.push((path, answer, ctx.calls()));
+            }
+            assert_eq!(
+                answers,
+                paths.map(|path| (path, Err(ErrorCode::NotFound), vec![])),
+                "{config}",
+            );
+        }
+    }
+
+    /// `web_prefix` is part of the URL, so it is compared as the URL spells
+    /// it; only what follows it names a file and is decoded.
+    #[tokio::test]
+    async fn web_prefix_is_compared_before_decoding() {
+        let block = init_with(br#"{"web_prefix":"/my%20docs"}"#).await;
+        let ctx = ScriptedStorageCtx::new(vec![Ok(())]);
+        get(&block, "/my%20docs/a%20b.txt", &ctx)
+            .await
+            .expect("inside the prefix");
+        assert_eq!(ctx.calls(), vec!["a b.txt".to_string()]);
     }
 }
