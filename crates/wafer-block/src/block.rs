@@ -31,8 +31,13 @@ pub trait Block: crate::compat::MaybeSend + crate::compat::MaybeSync + 'static {
     /// one terminal event (Complete/Error/Drop/Continue).
     async fn handle(&self, ctx: &dyn Context, msg: Message, input: InputStream) -> OutputStream;
 
-    /// Lifecycle hook invoked by the runtime for events such as `Init`,
-    /// `Migrate`, and `Shutdown`. Default implementation is a no-op.
+    /// Lifecycle hook invoked by the runtime for the events of
+    /// [`LifecycleType`](crate::core_types::LifecycleType). Default
+    /// implementation is a no-op.
+    ///
+    /// An error for `Start` says that the block cannot do its job, as when a
+    /// listener's port is taken. It fails `Wafer::start()`, which stops every
+    /// block again.
     async fn lifecycle(
         &self,
         _ctx: &dyn Context,

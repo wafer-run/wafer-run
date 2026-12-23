@@ -12,15 +12,15 @@
 ///   registry — by the embedder, or by `seal()` for a block it downloads. They
 ///   name the offending block so the misconfiguration can be fixed at its
 ///   source.
-/// - **Boot / seal-time** (`AlreadySealed`, `GrantsRejected`, `BlocksNotFound`,
-///   `DuplicateToolNames`, `DuplicateEndpointRoutes`): raised
-///   during `Wafer::start()` / `seal()`, after all blocks are registered and
-///   the link graph is validated as a whole. All but `AlreadySealed` are the *aggregating*
-///   variants: each wraps a `Vec` and renders every item through
-///   [`render_boot_error_list`] so an operator sees all rejections /
-///   unresolved references in a single error rather than fixing them one at a
-///   time. (`BlockInit` is boot-adjacent — it fires per block during the
-///   lifecycle-start pass and is not aggregated.)
+/// - **Boot** (`AlreadySealed`, `GrantsRejected`, `BlocksNotFound`,
+///   `DuplicateToolNames`, `DuplicateEndpointRoutes`, `BlockStart`): raised
+///   after all blocks are registered. The first five come from `seal()`,
+///   which validates the link graph as a whole; `BlockStart` comes from the
+///   `Start` pass of `Wafer::start()`. All but `AlreadySealed` are the
+///   *aggregating* variants: each wraps a `Vec` and renders every item
+///   through [`render_boot_error_list`] so an operator sees all rejections /
+///   unresolved references / failed blocks in a single error rather than
+///   fixing them one at a time.
 /// - **Operational** (`Config`, `Flow`, `Wasm`, `Registry`, `Lockfile`,
 ///   `BlockInit`): raised while loading/compiling block assets
 ///   or executing flows. They wrap a single failure with enough context to
@@ -95,7 +95,7 @@ pub enum RuntimeError {
     InvalidBlockInfo(Box<crate::types::BlockInfoError>),
 
     // ── Block lifecycle ─────────────────────────────────────────────────
-    /// A block failed during initialization (lifecycle start).
+    /// A block failed during initialization (`lifecycle(Init)`).
     #[error("block '{name}' init failed: {reason}")]
     BlockInit {
         /// Block name.
@@ -103,6 +103,14 @@ pub enum RuntimeError {
         /// Cause of the init failure.
         reason: String,
     },
+
+    /// One or more blocks failed `lifecycle(Start)`: they cannot do their job
+    /// in this process, as `wafer-run/http-listener` cannot when its port is
+    /// taken. `Wafer::run_start_lifecycle()` returns this after every block
+    /// was sent `Start`; `Wafer::start()` stops every block again before it
+    /// passes it on.
+    #[error("{}", render_boot_error_list("block(s) failed to start", .0, render_block_start_error))]
+    BlockStart(Vec<BlockStartError>),
 
     // ── Configuration ───────────────────────────────────────────────────
     /// Configuration error (parsing, serialization, file I/O).
@@ -236,6 +244,20 @@ pub struct GrantValidationError {
     pub grant: crate::types::ResourceGrant,
     /// Human-readable reason (e.g. "typed Storage grants may only be declared by the admin block").
     pub reason: String,
+}
+
+/// One block whose `lifecycle(Start)` failed, in
+/// [`RuntimeError::BlockStart`].
+#[derive(Debug, Clone)]
+pub struct BlockStartError {
+    /// Name the block is registered under.
+    pub block: String,
+    /// The error its `Start` returned.
+    pub error: crate::core_types::WaferError,
+    /// Why the block's `Init` failed, when it did, as
+    /// [`BlockInitState`](crate::BlockInitState) reports it. A failed `Init`
+    /// does not end the start by itself; it is often what `error` comes from.
+    pub init_failure: Option<String>,
 }
 
 /// Rejection reasons surfaced by [`crate::registry::BlockRegistry::add_alias`]
@@ -475,6 +497,14 @@ fn render_grant_rejection(e: &GrantValidationError) -> String {
     format!("  - block `{}`: {}", e.block, e.reason)
 }
 
+fn render_block_start_error(e: &BlockStartError) -> String {
+    let failed = format!("  - block `{}`: {}", e.block, e.error);
+    match &e.init_failure {
+        Some(reason) => format!("{failed} ({reason})"),
+        None => failed,
+    }
+}
+
 fn render_duplicate_tool_name(e: &DuplicateToolNameError) -> String {
     format!(
         "  - `{}` claimed by {} endpoints:\n{}",
@@ -598,6 +628,31 @@ mod tests {
         assert!(display.contains("example/foo"), "display: {display}");
         assert!(display.contains("typed Storage"), "display: {display}");
         assert!(display.contains("typed Network"), "display: {display}");
+    }
+
+    #[test]
+    fn block_start_renders_every_block_with_its_error() {
+        use crate::core_types::{ErrorCode, WaferError};
+
+        let err = RuntimeError::BlockStart(vec![
+            BlockStartError {
+                block: "org/listener".into(),
+                error: WaferError::new(ErrorCode::Unavailable, "cannot listen on 127.0.0.1:80"),
+                init_failure: None,
+            },
+            BlockStartError {
+                block: "org/queue".into(),
+                error: WaferError::new(ErrorCode::FailedPrecondition, "not initialized"),
+                init_failure: Some("lifecycle init failed: Unavailable: no broker".into()),
+            },
+        ]);
+        assert_eq!(
+            err.to_string(),
+            "2 block(s) failed to start:\n  \
+             - block `org/listener`: Unavailable: cannot listen on 127.0.0.1:80\n  \
+             - block `org/queue`: FailedPrecondition: not initialized \
+             (lifecycle init failed: Unavailable: no broker)",
+        );
     }
 
     #[test]

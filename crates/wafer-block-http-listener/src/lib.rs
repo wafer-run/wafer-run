@@ -558,10 +558,12 @@ struct RequestLimits {
 
 /// Everything Init resolves from the listener's config. Built only when every
 /// value is valid, then stored once — a failed Init leaves nothing behind, so
-/// [`Block::bind`] refuses to start a half-configured server.
+/// `Start` fails instead of opening a port for a half-configured server.
 #[derive(Debug)]
 struct ListenerSettings {
+    /// What to dispatch to; `None` = nothing to serve, so no port is opened.
     target: Option<DispatchTarget>,
+    /// The address to open. Never empty when there is a `target`.
     listen: String,
     /// SEC-07: trusted reverse proxies as exact IPs and/or CIDR ranges.
     /// `X-Forwarded-For` is honored only when the immediate peer matches one
@@ -574,8 +576,17 @@ struct ListenerSettings {
 impl ListenerSettings {
     /// Config rule for every key: absent = the documented default;
     /// present-but-invalid = a loud Init error naming the value, never a
-    /// silent fall-back.
+    /// silent fall-back. `listen` has no default, so a listener with
+    /// something to dispatch to is refused without one.
     fn from_config(config: &BlockConfig) -> Result<Self, WaferError> {
+        let target = config.dispatch_target();
+        let listen = config.str("listen");
+        if target.is_some() && listen.is_empty() {
+            return Err(WaferError::new(
+                ErrorCode::InvalidArgument,
+                "listen (host:port) is required when a flow or block is set",
+            ));
+        }
         let trusted_proxies = parse_trusted_proxies(config.str("trusted_proxies"))
             .map_err(|msg| WaferError::new(ErrorCode::InvalidArgument, msg))?;
         let max_body_bytes =
@@ -620,8 +631,8 @@ impl ListenerSettings {
             })
         };
         Ok(Self {
-            target: config.dispatch_target(),
-            listen: config.str("listen").to_string(),
+            target,
+            listen: listen.to_string(),
             trusted_proxies,
             limits: RequestLimits {
                 max_body_bytes: usize_of("max_body_bytes", max_body_bytes)?,
@@ -1020,17 +1031,23 @@ async fn serve_connection(
 ///
 /// Singleton infrastructure block (one listener per registration). On
 /// `LifecycleType::Init` it resolves and caches its [`ListenerSettings`]
-/// (listen address, dispatch target, trusted proxies, request limits). The
-/// actual TCP bind and HTTP/1.1 server are spawned in [`Block::bind`] once the
-/// runtime hands over a `RuntimeHandle`. `LifecycleType::Stop` signals the
-/// server through a `tokio::sync::oneshot` channel and returns once it has
-/// drained its connections (bounded by `shutdown_grace_secs`).
+/// (listen address, dispatch target, trusted proxies, request limits). On
+/// `LifecycleType::Start` it opens the TCP port, or fails naming the address;
+/// without a dispatch target it opens nothing. The HTTP/1.1 server on that
+/// port is spawned in [`Block::bind`], once the runtime hands over a
+/// `RuntimeHandle`; until then the kernel queues the clients that connect.
+/// `LifecycleType::Stop` signals the server through a
+/// `tokio::sync::oneshot` channel and returns once it has drained its
+/// connections (bounded by `shutdown_grace_secs`).
 ///
 /// The `handle` method itself only returns `OutputStream::continue_with(msg)`;
 /// real request handling happens inside the spawned server task, not in the
 /// block-message pipeline.
 pub(crate) struct HttpListenerBlock {
     settings: OnceLock<ListenerSettings>,
+    /// The port `Start` opened and its address, until `bind` serves it or
+    /// `Stop` closes it.
+    socket: Mutex<Option<(TcpListener, SocketAddr)>>,
     shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
     /// The server task `bind` spawned; `Stop` awaits it so the listener has
     /// drained (or aborted) its connections when `Stop` returns.
@@ -1045,11 +1062,12 @@ impl Default for HttpListenerBlock {
 
 impl HttpListenerBlock {
     /// Construct an unconfigured listener. Its settings are filled in from
-    /// [`BlockInfo`] config on the `Init` lifecycle event; the underlying TCP
-    /// listener is not bound until [`Block::bind`] runs.
+    /// [`BlockInfo`] config on the `Init` lifecycle event; its port is opened
+    /// on `Start`.
     pub(crate) fn new() -> Self {
         Self {
             settings: OnceLock::new(),
+            socket: Mutex::new(None),
             shutdown_tx: Mutex::new(None),
             server: Mutex::new(None),
         }
@@ -1069,8 +1087,10 @@ impl Block for HttpListenerBlock {
         .flow_config(vec![
             ConfigVar::new(
                 "listen",
-                "Socket address the listener binds to (host:port).",
-                "0.0.0.0:8080",
+                "Socket address the listener opens (host:port). Required when \
+                 there is a flow or block to dispatch to; without one nothing \
+                 is opened.",
+                "",
             )
             .name("Listen address"),
             ConfigVar::new(
@@ -1177,13 +1197,37 @@ impl Block for HttpListenerBlock {
     ) -> std::result::Result<(), WaferError> {
         if event.event_type == LifecycleType::Init && self.settings.get().is_none() {
             // Resolve every setting before caching any: on error nothing is
-            // set, so `bind()` refuses to start the server. An invalid
-            // security or limit config must fail loud, never silently degrade.
+            // set, so `Start` fails. An invalid security or limit config must
+            // fail loud, never silently degrade.
             let settings = ListenerSettings::from_config(&BlockConfig::from_event(&event))?;
             self.settings.set(settings).ok();
         }
 
+        if event.event_type == LifecycleType::Start {
+            let settings = self
+                .settings
+                .get()
+                .ok_or_else(|| WaferError::new(ErrorCode::FailedPrecondition, "not initialized"))?;
+            if settings.target.is_some() {
+                let opened = TcpListener::bind(&settings.listen)
+                    .await
+                    .and_then(|listener| {
+                        let addr = listener.local_addr()?;
+                        Ok((listener, addr))
+                    })
+                    .map_err(|e| {
+                        WaferError::new(
+                            ErrorCode::Unavailable,
+                            format!("cannot listen on {}: {e}", settings.listen),
+                        )
+                    })?;
+                *self.socket.lock() = Some(opened);
+            }
+        }
+
         if event.event_type == LifecycleType::Stop {
+            // Still here when `bind` never ran: another block's `Start` failed.
+            drop(self.socket.lock().take());
             if let Some(tx) = self.shutdown_tx.lock().take() {
                 let _ = tx.send(());
             }
@@ -1208,10 +1252,12 @@ impl Block for HttpListenerBlock {
         let Some(target) = settings.target.clone() else {
             return;
         };
-        if settings.listen.is_empty() {
+        let Some((listener, addr)) = self.socket.lock().take() else {
+            tracing::error!(
+                "wafer-run/http-listener has no open port to serve: Start failed or did not run"
+            );
             return;
-        }
-        let listen = settings.listen.clone();
+        };
         let limits = settings.limits;
         let cx = Arc::new(RequestContext {
             runtime: *handle,
@@ -1223,31 +1269,24 @@ impl Block for HttpListenerBlock {
         let (tx, rx) = oneshot::channel();
         *self.shutdown_tx.lock() = Some(tx);
 
+        // CONTRACT: See wafer-run/src/runtime/lifecycle.rs::start for the
+        // full description. This event must remain target = "wafer.runtime",
+        // event = "listening", with an `addr` field carrying the address that
+        // is open (for port 0 in `listen`, the port the system chose).
+        // Consumed by `wafer dev`'s boot summary in
+        // wafer-cli/src/commands/dev/summary.rs.
+        tracing::info!(
+            target: "wafer.runtime",
+            event = "listening",
+            %addr,
+            "wafer-run/http-listener listening"
+        );
+
         let server = tokio::spawn(async move {
             let handler = axum::routing::any(move |req: Request| dispatch_request(cx.clone(), req));
             let app = axum::Router::new()
                 .route("/{*rest}", handler.clone())
                 .route("/", handler);
-
-            let listener = match TcpListener::bind(&listen).await {
-                Ok(l) => l,
-                Err(e) => {
-                    tracing::error!("wafer-run/http-listener failed to bind {}: {}", listen, e);
-                    return;
-                }
-            };
-
-            // CONTRACT: See wafer-run/src/runtime/lifecycle.rs::start for the
-            // full description. This event must remain
-            // target = "wafer.runtime", event = "listening", with an `addr`
-            // field carrying the bind address. Consumed by `wafer dev`'s boot
-            // summary in wafer-cli/src/commands/dev/summary.rs.
-            tracing::info!(
-                target: "wafer.runtime",
-                event = "listening",
-                addr = %listen,
-                "wafer-run/http-listener listening"
-            );
 
             serve(listener, app, limits, rx).await;
         });
@@ -1698,7 +1737,7 @@ mod tests {
             "error must name the bad entry, got: {}",
             err.message
         );
-        // Nothing was cached — `bind()` would refuse to start the server.
+        // Nothing was cached, so `Start` fails.
         assert!(block.settings.get().is_none());
     }
 
@@ -1741,6 +1780,30 @@ mod tests {
             err.message
         );
         assert!(block.settings.get().is_none());
+    }
+
+    /// `listen` has no default, so a listener with something to dispatch to
+    /// is refused without one.
+    #[tokio::test]
+    async fn init_refuses_a_target_without_a_listen_address() {
+        for config in [
+            serde_json::json!({ "flow": "some-flow" }),
+            serde_json::json!({ "flow": "some-flow", "listen": "" }),
+            serde_json::json!({ "block": "org/some-block", "listen": "" }),
+        ] {
+            let block = HttpListenerBlock::new();
+            let err = block
+                .lifecycle(&NoopCtx, init_event(&config))
+                .await
+                .expect_err("a target without an address must fail Init");
+            assert_eq!(err.code, ErrorCode::InvalidArgument, "{config}");
+            assert!(
+                err.message.contains("listen"),
+                "error must name the key, got: {}",
+                err.message
+            );
+            assert!(block.settings.get().is_none(), "{config} cached settings");
+        }
     }
 
     /// Absent limits use the documented defaults (no error).
