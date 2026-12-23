@@ -245,8 +245,9 @@ impl Wafer {
     ///
     /// Used by:
     /// - [`Wafer::start`] (native), which needs every block initialized
-    ///   before `bind()` because some blocks (e.g. `wafer-run/http-listener`)
-    ///   read their config in Init and consume it in `bind()`.
+    ///   before `Start` and `bind()` because some blocks (e.g.
+    ///   `wafer-run/http-listener`) read their config in Init and consume it
+    ///   there.
     /// - Cloudflare Workers' boot path (the Cloudflare Workers app), which calls
     ///   [`Wafer::seal`] but not `start()`/`bind()`. Without an eager pass,
     ///   blocks that need Init-time side effects (e.g. admin block running
@@ -283,8 +284,13 @@ impl Wafer {
     /// registered block before dispatching `lifecycle(Start)` and calling
     /// `bind()`. This is the eager native entry-point: blocks like
     /// `wafer-run/http-listener` read configuration in `Init` and use it in
-    /// `bind()` (e.g. the TCP listen address), so `start()` must guarantee
-    /// every block is fully initialized before `bind()` runs.
+    /// `Start` (e.g. the TCP listen address), so `start()` must guarantee
+    /// every block is fully initialized before `Start` runs.
+    ///
+    /// A failed `Init` alone does not fail the start (see
+    /// [`Wafer::init_all_blocks`]); a failed `Start` does. `start()` then
+    /// stops every block again with [`Wafer::shutdown`] and returns
+    /// [`RuntimeError::BlockStart`].
     ///
     /// `start()` seals the runtime itself, so it is called on an unsealed
     /// runtime: after a direct [`Wafer::seal`] it returns
@@ -353,7 +359,10 @@ impl Wafer {
             }
         }
         self.init_all_blocks().await;
-        self.run_start_lifecycle().await;
+        if let Err(e) = self.run_start_lifecycle().await {
+            self.shutdown().await;
+            return Err(e);
+        }
 
         Ok(self.bind_all())
     }
@@ -365,11 +374,18 @@ impl Wafer {
     /// that drives its own boot sequence (e.g. a native application's
     /// `builder::boot`) after it has sealed, seeded, and run
     /// [`Wafer::init_all_blocks`]. Each block gets its own startup context so
-    /// WRAP attributes self-resource access to the correct caller. Failures
-    /// are logged-and-tolerated, matching the resilience contract of
-    /// `init_all_blocks`. Call before [`Wafer::bind_all`].
+    /// WRAP attributes self-resource access to the correct caller. Call before
+    /// [`Wafer::bind_all`].
+    ///
+    /// A block that cannot do its job says so here, as
+    /// `wafer-run/http-listener` does when its port is taken. Every block is
+    /// sent `Start` whatever the others answer, and
+    /// [`RuntimeError::BlockStart`] then names each one that failed, sorted by
+    /// name. A consumer that drives its own boot stops the blocks again with
+    /// [`Wafer::shutdown`] and does not go on to `bind_all`.
     #[cfg(not(target_arch = "wasm32"))]
-    pub async fn run_start_lifecycle(&self) {
+    pub async fn run_start_lifecycle(&self) -> Result<(), RuntimeError> {
+        let mut failed = Vec::new();
         for (name, registered) in &self.registration.blocks {
             // Each block gets its own context so WRAP sees the correct caller_id
             // when the block accesses its own resources during startup.
@@ -394,17 +410,27 @@ impl Wafer {
                 .await
             {
                 tracing::error!(block = %name, error = %e, "block start lifecycle failed");
+                failed.push(wafer_block::error::BlockStartError {
+                    block: name.clone(),
+                    error: e,
+                });
             }
         }
+        if failed.is_empty() {
+            return Ok(());
+        }
+        // `blocks` is a `HashMap`: sorted, the message is stable across boots.
+        failed.sort_by(|a, b| a.block.cmp(&b.block));
+        Err(RuntimeError::BlockStart(failed))
     }
 
     /// Consume the runtime, wrap it in `Arc`, and `bind()` every block to a
     /// `RuntimeHandle`.
     ///
-    /// Must run AFTER [`Wafer::run_start_lifecycle`]: blocks like
-    /// `wafer-run/http-listener` read `Init`-time config and bind their socket
-    /// in `bind()`, so binding before Start would observe incomplete state.
-    /// The returned `Arc<Self>` is the long-lived handle the server holds.
+    /// Must run AFTER [`Wafer::run_start_lifecycle`] succeeded: blocks like
+    /// `wafer-run/http-listener` serve from `bind()` what they opened in
+    /// `Start`. The returned `Arc<Self>` is the long-lived handle the server
+    /// holds.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn bind_all(self) -> Arc<Self> {
         let arc_self = Arc::new(self);

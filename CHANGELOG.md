@@ -288,6 +288,30 @@
     name, a schema wall, a path): the selected manifest is the operator's
     list.
 
+- **`Wafer::start()` returns once the HTTP listener's port is open, and a
+  block whose `Start` fails fails the start.** `wafer-run/http-listener`
+  opens its port in `Start`. When it cannot, `start()` stops every block
+  again and returns an error that names the block and the address: "block
+  `wafer-run/http-listener`: Unavailable: cannot listen on 127.0.0.1:8080:
+  Address already in use".
+  - Added: `RuntimeError::BlockStart(Vec<BlockStartError>)`, with
+    `BlockStartError { block, error }`. It holds every block that failed,
+    sorted by name. Any block can fail a start this way. For a WASM guest
+    an error, a trap and spent fuel all count.
+  - Changed: `Wafer::run_start_lifecycle()` returns `Result<(),
+    RuntimeError>`. It sends `Start` to every block, then returns what
+    failed.
+  - Changed: the listener's `Init` refuses an empty `listen` when a `flow`
+    or `block` is set, and its `Start` fails when its `Init` did. `listen`
+    is declared without a default. The `wafer-run/http-server` flow sets
+    the listener's `flow`, so it needs a `listen`. Without a flow or block
+    the listener opens nothing, as before.
+  - Migrating: an embedder that drives the boot itself calls
+    `run_start_lifecycle()` before `bind_all()`, because the port opens
+    there, and handles its error: it stops the blocks with `shutdown()` and
+    does not call `bind_all()` after it. An exhaustive `match` on
+    `RuntimeError` needs the new arm.
+
 - **A name is a block or an alias, never both, and both are fixed at
   `seal()`.** `seal()` snapshots the registered blocks and aliases that
   every dispatch resolves against, but the registry stayed open: an alias

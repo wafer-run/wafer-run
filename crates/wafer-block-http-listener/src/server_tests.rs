@@ -1,6 +1,6 @@
-//! The listener driven over real sockets: `Init` + `bind` start the actual
-//! server, and raw HTTP/1.1 bytes exercise it the way a client (or a slow,
-//! hostile one) would.
+//! The listener driven over real sockets: `Init` + `Start` + `bind` run the
+//! actual server, and raw HTTP/1.1 bytes exercise it the way a client (or a
+//! slow, hostile one) would.
 
 use std::{
     net::SocketAddr,
@@ -302,6 +302,38 @@ impl wafer_block::Runtime for TestRuntime {
     }
 }
 
+fn event(event_type: LifecycleType) -> LifecycleEvent {
+    LifecycleEvent {
+        event_type,
+        data: Vec::new(),
+    }
+}
+
+/// A listener with `extra` merged into its config that has run `Init` and
+/// `Start`, and the loopback address it opened. Nothing serves it yet.
+async fn started_block(extra: serde_json::Value) -> (HttpListenerBlock, SocketAddr) {
+    let mut config = serde_json::json!({ "listen": "127.0.0.1:0", "flow": "echo" });
+    for (key, value) in extra.as_object().expect("extra config is an object") {
+        config[key] = value.clone();
+    }
+    let block = HttpListenerBlock::new();
+    block
+        .lifecycle(&NoopCtx, init_event(&config))
+        .await
+        .expect("test config passes Init");
+    block
+        .lifecycle(&NoopCtx, event(LifecycleType::Start))
+        .await
+        .expect("Start succeeds");
+    let addr = block
+        .socket
+        .lock()
+        .as_ref()
+        .and_then(|socket| socket.local_addr().ok())
+        .expect("Start opened a port");
+    (block, addr)
+}
+
 /// A running listener on a loopback port. Dropping it drops the block, whose
 /// shutdown sender going away stops the server.
 struct Server {
@@ -311,42 +343,12 @@ struct Server {
 }
 
 impl Server {
-    /// Start a listener with `extra` merged into its Init config and wait
-    /// until it accepts connections.
+    /// Start a listener with `extra` merged into its config and serve it.
     async fn start(extra: serde_json::Value) -> Self {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .expect("reserve a loopback port")
-            .port();
-        let addr = SocketAddr::from(([127, 0, 0, 1], port));
-        let mut config = serde_json::json!({ "listen": addr.to_string(), "flow": "echo" });
-        for (key, value) in extra.as_object().expect("extra config is an object") {
-            config[key] = value.clone();
-        }
-        let block = HttpListenerBlock::new();
-        block
-            .lifecycle(&NoopCtx, init_event(&config))
-            .await
-            .expect("test config passes Init");
+        let (block, addr) = started_block(extra).await;
         let runtime = Arc::new(TestRuntime::default());
         let dyn_runtime: Arc<dyn wafer_block::Runtime> = runtime.clone();
         block.bind(Box::new(dyn_runtime));
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            // The probe connection closes at once, which frees its slot; the
-            // short sleep after lets the server notice before a test that
-            // counts connections starts.
-            if TcpStream::connect(addr).await.is_ok() {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "listener never came up on {addr}"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
         Self {
             block,
             addr,
@@ -374,13 +376,7 @@ impl Server {
     /// Stop the listener through its lifecycle, as the runtime does.
     async fn stop(&self) {
         self.block
-            .lifecycle(
-                &NoopCtx,
-                LifecycleEvent {
-                    event_type: LifecycleType::Stop,
-                    data: Vec::new(),
-                },
-            )
+            .lifecycle(&NoopCtx, event(LifecycleType::Stop))
             .await
             .expect("Stop succeeds");
     }
@@ -440,6 +436,25 @@ async fn producer_cancelled(server: &Server, within: Duration, why: &str) {
     tokio::time::timeout(within, server.runtime.cancelled.notified())
         .await
         .unwrap_or_else(|_| panic!("the producer was not cancelled within {within:?}: {why}"));
+}
+
+/// When another block fails its `Start`, `bind` never runs: `Stop` closes
+/// the port this one opened.
+#[tokio::test]
+async fn stop_closes_a_port_that_was_never_served() {
+    let (block, addr) = started_block(serde_json::json!({})).await;
+    TcpStream::connect(addr)
+        .await
+        .expect("the port is open after Start");
+
+    block
+        .lifecycle(&NoopCtx, event(LifecycleType::Stop))
+        .await
+        .expect("Stop succeeds");
+
+    TcpStream::connect(addr)
+        .await
+        .expect_err("the port is closed after Stop");
 }
 
 /// A trusted proxy that appends its hop as a separate `X-Forwarded-For`

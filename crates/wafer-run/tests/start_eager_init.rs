@@ -1,6 +1,7 @@
 //! Wafer::start() must eagerly init every registered block before the
 //! Start dispatch + bind() loop. Otherwise blocks like wafer-run/http-listener
-//! that read config in Init and use it in bind() get an empty Init state.
+//! that read config in Init and use it in Start and bind() get an empty Init
+//! state.
 //!
 //! Regression: PR #98 made Init lazy and seal() skip Init; start() didn't
 //! re-introduce eager Init, so blocks whose bind() depends on Init state
@@ -141,7 +142,7 @@ async fn composed_boot_steps_match_start() {
     // Drive the boot funnel by hand, exactly as a custom native boot path does.
     wafer.seal().await.expect("seal");
     wafer.init_all_blocks().await;
-    wafer.run_start_lifecycle().await;
+    wafer.run_start_lifecycle().await.expect("start");
     let _arc = wafer.bind_all();
 
     assert_eq!(

@@ -53,7 +53,8 @@ pub use wafer_block::{
     compat::{MaybeSend, MaybeSync},
     config::{BlockConfig, DispatchTarget},
     error::{
-        AliasError, BlockReferenceError, BlockReferenceSource, GrantValidationError, RuntimeError,
+        AliasError, BlockReferenceError, BlockReferenceSource, BlockStartError,
+        GrantValidationError, RuntimeError,
     },
     executor::{extract_path_vars, match_path, matches_pattern},
     // Canonical hash/hex helpers (from wafer_block::hash) — re-exported at the

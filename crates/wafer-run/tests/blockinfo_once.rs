@@ -247,7 +247,10 @@ async fn info_is_called_once_across_registration_seal_build_and_dispatch() {
     )
     .await;
     wafer.init_all_blocks().await;
-    wafer.run_start_lifecycle().await;
+    wafer
+        .run_start_lifecycle()
+        .await
+        .expect("start every block");
     wafer.shutdown().await;
 
     assert_eq!(
