@@ -96,9 +96,9 @@
     like a file that is not there: the index with `web_spa`, else `NotFound`.
   - The path is read in the one spelling `canonical_path` gives, which every
     HTTP adapter writes. One in another spelling is `NotFound`, with
-    `web_spa` too, and so is a message without a path, which got the index.
-    A warning in the log tells the host or block that writes `req.resource`
-    to use that function.
+    `web_spa` too, and a warning in the log tells the host or block that
+    writes `req.resource` to use that function. A message without a path is
+    `NotFound` as well; it got the index.
   - Migrating: a stored key that itself contains an escape, such as
     `a%20b`, is now requested as `a%2520b`. Renamed to the plain `a b`, it
     keeps its URL `a%20b`.

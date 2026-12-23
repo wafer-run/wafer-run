@@ -181,6 +181,10 @@ mod bindings {
         ///   capital hex digits: `/@me` and `/caf%C3%A9`, not `/%40me` and
         ///   `/caf%c3%a9`.
         ///
+        /// A host that holds the path already escaped decodes each segment
+        /// once before it applies these rules: otherwise `%20` becomes
+        /// `%2520`, which is valid and names another file.
+        ///
         /// Routes are compared with that text. Another spelling is not
         /// converted: it can miss the route written for the path, and
         /// `wafer-run/web` serves no file for it.

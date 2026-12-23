@@ -93,10 +93,16 @@ impl WebBlock {
     }
 
     async fn serve_file(ctx: &dyn Context, msg: &Message, config: &WebConfig) -> OutputStream {
-        // Routes are compared with the text of the path, and this block reads
-        // the same text: only the one spelling of a path names a file. An
-        // empty path is not the path `/`.
+        // A client's request line may hold no path: `*`, or a host alone, which
+        // leaves the path empty. That is not the path `/`, and not the host's
+        // mistake, so nothing is logged.
         let path = msg.path();
+        if matches!(path, "" | "*") {
+            return err_not_found("Not found");
+        }
+
+        // Routes are compared with the text of the path, and this block reads
+        // the same text: only the one spelling of a path names a file.
         if !path.starts_with('/') || http_codec::canonical_path(path) != path {
             // The path stays out of the log: it may hold a token.
             tracing::warn!(
@@ -988,7 +994,9 @@ mod tests {
 
     /// Only the one spelling of a path names a file. Another one, and a path
     /// that does not start with `/`, is `NotFound` without asking storage, in
-    /// SPA mode too, and one warning tells its writer how to write it.
+    /// SPA mode too, and one warning tells its writer how to write it. An
+    /// empty path and `*` get the same answer and no warning: a client's
+    /// request line may hold no path.
     ///
     /// No other test may get that warning: `tracing` settles at a call site's
     /// first use whether anything listens there, and a test on another thread,
@@ -998,28 +1006,28 @@ mod tests {
         let warnings = Arc::new(AtomicUsize::new(0));
         let _default = tracing::subscriber::set_default(CountWarnings(warnings.clone()));
         let refused = [
-            "",
-            "*",
-            "a.txt",
-            "//a.txt",
-            "/./a.txt",
-            "/x/../a.txt",
-            "/x/%2e%2e/a.txt",
-            "/%61.txt",
-            "/caf%c3%a9.txt",
-            "/café.txt",
-            "/a b.txt",
-            "/a*b.txt",
-            "/100%.txt",
+            ("", 0),
+            ("*", 0),
+            ("a.txt", 1),
+            ("//a.txt", 1),
+            ("/./a.txt", 1),
+            ("/x/../a.txt", 1),
+            ("/x/%2e%2e/a.txt", 1),
+            ("/%61.txt", 1),
+            ("/caf%c3%a9.txt", 1),
+            ("/café.txt", 1),
+            ("/a b.txt", 1),
+            ("/a*b.txt", 1),
+            ("/100%.txt", 1),
         ];
         for config in ["{}", r#"{"web_spa":true}"#] {
             let block = init_with(config.as_bytes()).await;
-            for path in refused {
+            for (path, warned) in refused {
                 let ctx = ScriptedStorageCtx::new(vec![Ok(())]);
                 let answer = get(&block, path, &ctx).await.map_err(|e| e.code);
                 assert_eq!(
                     (answer, ctx.calls(), warnings.swap(0, Ordering::Relaxed)),
-                    (Err(ErrorCode::NotFound), vec![], 1),
+                    (Err(ErrorCode::NotFound), vec![], warned),
                     "{config} {path:?}"
                 );
             }
