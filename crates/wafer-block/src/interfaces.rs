@@ -950,8 +950,8 @@ fn storage_action_spec(op: &str) -> ActionSpec {
             response_schema: Some(json!({
                 "type": "object",
                 "properties": {
-                    "data": { "type": "string", "description": "Base64-encoded bytes" },
-                    "info": { "type": "object" }
+                    "data": { "type": "string", "description": "Object body bytes, raw (second chunk)." },
+                    "info": { "type": "object", "description": "ObjectInfo header frame (first chunk)." }
                 }
             })),
         },
@@ -1129,7 +1129,7 @@ fn crypto_action_spec(op: &str) -> ActionSpec {
             response_schema: Some(json!({
                 "type": "object",
                 "properties": {
-                    "bytes": { "type": "string", "description": "Base64-encoded random bytes" }
+                    "bytes": bytes_schema("Random bytes.")
                 }
             })),
         },
@@ -1161,16 +1161,16 @@ fn network_action_spec(op: &str) -> ActionSpec {
                     "method": { "type": "string" },
                     "url": { "type": "string" },
                     "headers": { "type": "object", "additionalProperties": { "type": "string" } },
-                    "body": { "type": "string", "description": "Base64-encoded request body" }
+                    "body": bytes_schema("Request body bytes.")
                 },
                 "required": ["method", "url"]
             })),
             response_schema: Some(json!({
                 "type": "object",
                 "properties": {
-                    "status_code": { "type": "integer" },
-                    "headers": { "type": "object" },
-                    "body": { "type": "string", "description": "Base64-encoded response body" }
+                    "status_code": { "type": "integer", "description": "From the ResponseHeader header frame (first chunk)." },
+                    "headers": { "type": "object", "description": "From the ResponseHeader header frame (first chunk)." },
+                    "body": { "type": "string", "description": "Response body bytes, raw (second chunk)." }
                 }
             })),
         },
@@ -1182,7 +1182,7 @@ fn network_action_spec(op: &str) -> ActionSpec {
                     "method": { "type": "string" },
                     "url": { "type": "string" },
                     "headers": { "type": "object", "additionalProperties": { "type": "string" } },
-                    "body": { "type": "string", "description": "Base64-encoded request body" }
+                    "body": bytes_schema("Request body bytes.")
                 },
                 "required": ["method", "url"]
             })),
@@ -1354,6 +1354,49 @@ mod tests {
                     "op '{op}' does not belong in the '{prefix}*' family slice"
                 );
             }
+        }
+    }
+
+    /// A wire field that holds bytes is described as what a JSON guest writes
+    /// and reads there: what serde makes of the DTO in JSON.
+    #[test]
+    fn byte_fields_are_described_as_arrays_of_numbers() {
+        use crate::wire::{crypto::RandomBytesResponse, network::Request, storage::PutRequest};
+
+        fn check(
+            op: &str,
+            field: &str,
+            dto: &serde_json::Value,
+            schema: Option<serde_json::Value>,
+        ) {
+            assert_eq!(dto[field], json!([0, 255]), "{op}: `{field}` in JSON");
+            let described = &schema.expect("schema")["properties"][field];
+            assert_eq!(described["type"], "array", "{op}: `{field}`");
+            assert_eq!(described["items"]["type"], "integer", "{op}: `{field}`");
+        }
+
+        let op = ServiceOp::STORAGE_PUT;
+        let put = json!(PutRequest {
+            folder: String::new(),
+            key: String::new(),
+            data: vec![0, 255],
+            content_type: String::new(),
+        });
+        check(op, "data", &put, storage_action_spec(op).message_schema);
+
+        let op = ServiceOp::CRYPTO_RANDOM_BYTES;
+        let bytes = vec![0, 255];
+        let random = json!(RandomBytesResponse { bytes });
+        check(op, "bytes", &random, crypto_action_spec(op).response_schema);
+
+        for op in ServiceOp::NETWORK_OPS {
+            let request = json!(Request {
+                method: String::new(),
+                url: String::new(),
+                headers: HashMap::new(),
+                body: Some(vec![0, 255]),
+            });
+            check(op, "body", &request, network_action_spec(op).message_schema);
         }
     }
 

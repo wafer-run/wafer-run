@@ -3142,6 +3142,11 @@
   reads the byte string. A JSON guest sends an array of numbers, as before.
   Text is refused, as before; the error now names both forms, and the
   `storage@v1` schema describes the array.
+- The schemas in `wafer_block::interfaces`, which the inspector shows,
+  describe bytes as they are sent. The request `body` of `network.do` and
+  `network.do_streaming` and the `bytes` that `crypto.random_bytes` answers
+  with are arrays of numbers from 0 to 255. `storage.get` and `network.do`
+  answer with raw bytes, in the chunk after the header.
 - **`validate_all_block_configs` logs one line per call, not one per
   block.** When the config source failed, the validator wrote a line per
   config-declaring block, each with the source's error text. A source that
