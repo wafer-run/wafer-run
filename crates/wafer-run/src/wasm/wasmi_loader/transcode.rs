@@ -1,9 +1,13 @@
 //! JSON ⇄ MessagePack transcoding for guests that negotiated
 //! `HostCodec::Json` (see `wafer_block::abi::HOST_CODEC_EXPORT`).
 //!
-//! Wire DTOs are MessagePack *named maps* with plain `Vec<u8>` byte fields
-//! (no `serde_bytes` in `wafer_block::wire`), so a lossless transcode
-//! exists: bytes are integer arrays on both sides and map keys are strings.
+//! Wire DTOs are MessagePack *named maps*, so map keys are strings on both
+//! sides. JSON has no byte string, so a JSON guest writes and reads every
+//! byte field as an integer array. A plain `Vec<u8>` field is one in
+//! MessagePack too. `wafer_block::wire::storage::PutRequest::data`, the only
+//! byte string in `wafer_block::wire`, also decodes from the integer array a
+//! JSON request becomes. The transcode is therefore lossless without knowing
+//! which DTO it carries.
 //!
 //! The transcode streams one format's events straight into the other's
 //! serializer (`serde_transcode`) rather than materializing a

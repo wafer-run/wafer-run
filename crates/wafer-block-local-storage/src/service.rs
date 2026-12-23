@@ -81,6 +81,10 @@ fn is_staging(path: &Path, staging: &Path) -> bool {
 /// because a write is renamed there from the root's staging directory; a
 /// folder mounted or symlinked onto another filesystem fails every write with
 /// an error that says so.
+///
+/// On Unix every object it writes is a file with mode 0600 and every folder it
+/// creates has mode 0700: only the user the server runs as, and root, can open
+/// them. A folder that exists keeps its mode.
 pub struct LocalStorageService {
     root: PathBuf,
 }
@@ -90,11 +94,19 @@ impl LocalStorageService {
     /// does not yet exist. All subsequent reads/writes are confined to this
     /// root via [`Self::validate_path`].
     ///
+    /// The folders above the root are not this service's: one that is missing
+    /// is created with the default mode.
+    ///
     /// Staged writes left behind by a process that stopped mid-write are
     /// deleted here (see [`STAGING_DIR`]).
     pub fn new(root: impl Into<PathBuf>) -> Result<Self, StorageError> {
         let root = root.into();
-        fs::create_dir_all(&root)
+        if let Some(above) = root.parent() {
+            fs::create_dir_all(above).map_err(|e| {
+                StorageError::Internal(format!("create {above:?} above the storage root: {e}"))
+            })?;
+        }
+        create_private_dirs(&root)
             .map_err(|e| StorageError::Internal(format!("create storage root {root:?}: {e}")))?;
         // Canonicalize so the root is always absolute. Without this, a
         // caller-supplied relative root (e.g. an application's default
@@ -118,7 +130,7 @@ impl LocalStorageService {
                 )))
             }
         }
-        fs::create_dir_all(&staging).map_err(|e| {
+        create_private_dirs(&staging).map_err(|e| {
             StorageError::Internal(format!("create staging directory {staging:?}: {e}"))
         })?;
         Ok(Self { root })
@@ -204,8 +216,12 @@ impl LocalStorageService {
     /// rename and, on Unix, the key's directory after it, so a power loss
     /// leaves the previous object or the new one, never an empty file.
     ///
-    /// Shared by both `put` (buffered) and `put_streaming` so the atomicity
-    /// guarantee cannot drift between them.
+    /// The temp file is always a new one (see [`create_staged_file`]). On Unix
+    /// it has mode 0600 and the rename keeps it, whatever mode the object it
+    /// replaces had.
+    ///
+    /// Shared by both `put` (buffered) and `put_streaming` so these
+    /// guarantees cannot drift between them.
     async fn atomic_write<F, Fut>(&self, path: &Path, fill: F) -> Result<(), StorageError>
     where
         F: FnOnce(tokio::fs::File) -> Fut,
@@ -214,7 +230,7 @@ impl LocalStorageService {
         use tokio::io::AsyncWriteExt;
 
         if let Some(parent) = path.parent() {
-            tokio::fs::create_dir_all(parent)
+            create_private_dirs_async(parent)
                 .await
                 .map_err(|e| StorageError::Internal(format!("create dirs for {path:?}: {e}")))?;
         }
@@ -222,16 +238,13 @@ impl LocalStorageService {
         // Re-created on every write, so a write still works after something
         // outside this service removed the directory.
         let staging = self.staging_path();
-        tokio::fs::create_dir_all(&staging).await.map_err(|e| {
+        create_private_dirs_async(&staging).await.map_err(|e| {
             StorageError::Internal(format!("create staging directory {staging:?}: {e}"))
         })?;
-        let tmp = staged_temp_path(&staging);
+        let (tmp, file) = create_staged_file(&staging).await?;
 
         // Fill + flush the temp file; on any error remove it and propagate.
         let filled = async {
-            let file = tokio::fs::File::create(&tmp)
-                .await
-                .map_err(|e| StorageError::Internal(format!("create temp {tmp:?}: {e}")))?;
             let mut file = fill(file).await?;
             file.flush()
                 .await
@@ -342,13 +355,56 @@ fn metadata_or_not_found(
 /// writes begin within the same nanosecond.
 static TEMP_WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Build a unique temp path in `staging` (the root's [`STAGING_DIR`]). The
-/// name carries the pid plus a monotonic sequence number so concurrent
-/// writers never collide on the temp file.
+/// Build the next temp path in `staging` (the root's [`STAGING_DIR`]). The
+/// name carries the pid plus a monotonic sequence number, so no two writes of
+/// this process get the same one.
 fn staged_temp_path(staging: &Path) -> PathBuf {
     let seq = TEMP_WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let pid = std::process::id();
     staging.join(format!("{pid}.{seq}.tmp"))
+}
+
+/// Create the temp file of one write in `staging`, with mode 0600 on Unix, and
+/// return it with its path.
+///
+/// The file is always a new one, so its owner, mode and bytes are this
+/// write's. A name that is taken, by a file or a link, belongs to somebody
+/// else (another container's server can have the same pid): it is left alone
+/// and the next name is tried.
+async fn create_staged_file(staging: &Path) -> Result<(PathBuf, tokio::fs::File), StorageError> {
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    loop {
+        let tmp = staged_temp_path(staging);
+        match options.open(&tmp).await {
+            Ok(file) => return Ok((tmp, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                return Err(StorageError::Internal(format!("create temp {tmp:?}: {e}")));
+            }
+        }
+    }
+}
+
+/// Create the folder `path` and every missing folder above it, each with mode
+/// 0700 on Unix. A folder that exists keeps its mode.
+///
+/// A folder's mode decides who may replace the files in it, whatever their own
+/// mode is, so the folders are as private as the files.
+fn create_private_dirs(path: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path)
+}
+
+/// [`create_private_dirs`] on a blocking thread, for the async methods.
+async fn create_private_dirs_async(path: &Path) -> std::io::Result<()> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || create_private_dirs(&path)).await?
 }
 
 #[wafer_async_trait]
@@ -591,7 +647,7 @@ impl StorageService for LocalStorageService {
 
     async fn create_folder(&self, name: &str, _public: bool) -> Result<(), StorageError> {
         let path = self.validate_path(&self.folder_path(name))?;
-        tokio::fs::create_dir_all(&path)
+        create_private_dirs_async(&path)
             .await
             .map_err(|e| StorageError::Internal(format!("create folder {path:?}: {e}")))?;
         Ok(())
@@ -765,7 +821,7 @@ mod tests {
     /// components at the syscall level as it walks up creating ancestors,
     /// so a traversal key materialized directories *outside* the storage
     /// root before the write was ever refused. Validation must happen
-    /// first, and `create_dir_all` must only ever run on its normalized,
+    /// first, and folders must only ever be created from its normalized,
     /// in-root result.
     #[tokio::test]
     async fn put_rejects_traversal_key_without_creating_dirs_outside_root() {
@@ -798,7 +854,7 @@ mod tests {
     /// raw joined path BEFORE `validate_path`, identical to the `put` bug
     /// above. A traversal folder name materialized a directory *outside*
     /// the storage root before the create was ever refused. Validation
-    /// must happen first, and `create_dir_all` must only ever run on the
+    /// must happen first, and folders must only ever be created from the
     /// normalized, in-root result.
     #[tokio::test]
     async fn create_folder_rejects_traversal_name_without_creating_dirs_outside_root() {
@@ -962,6 +1018,159 @@ mod tests {
         let listing = svc.list("f", &ListOptions::default()).await.expect("list");
         let keys: Vec<&str> = listing.objects.iter().map(|o| o.key.as_str()).collect();
         assert_eq!(keys, vec!["k.bin"], "no temp-file residue after overwrite");
+    }
+
+    /// Every write leaves a file that only the server's user can read and
+    /// write: a buffered one, a streamed one, and one over a file whose mode
+    /// was wider.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stored_files_belong_to_the_server_alone() {
+        set_usual_umask();
+        let svc = LocalStorageService::new(tempdir()).expect("create svc");
+        let folder = svc.root.join("f");
+
+        svc.put("f", "a.bin", b"first", "application/octet-stream")
+            .await
+            .expect("put");
+        assert_eq!(mode_of(&folder.join("a.bin")), "600", "after a put");
+
+        let body = InputStream::from_stream(futures::stream::iter(vec![
+            Ok(b"in ".to_vec()),
+            Ok(b"chunks".to_vec()),
+        ]));
+        svc.put_streaming("f", "b.bin", body, "application/octet-stream")
+            .await
+            .expect("put_streaming");
+        assert_eq!(
+            mode_of(&folder.join("b.bin")),
+            "600",
+            "after a streamed put"
+        );
+
+        set_mode(&folder.join("a.bin"), 0o644);
+        svc.put("f", "a.bin", b"second", "application/octet-stream")
+            .await
+            .expect("put over the 0644 file");
+        assert_eq!(mode_of(&folder.join("a.bin")), "600", "after a put over it");
+    }
+
+    /// A write creates its staged file itself. It passes over a name that is
+    /// taken, by a file or by a link: what lies there stays as it is, and the
+    /// object is a new file with this write's bytes and mode.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_write_passes_over_staged_names_that_are_taken() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        // Lay something at each of the names that come next. The tests of this
+        // process share the counter, so these are more names than all the
+        // others take. Returns them with the first number after them.
+        fn take_next_names(svc: &LocalStorageService, lay: impl Fn(&Path)) -> (Vec<PathBuf>, u64) {
+            let next = TEMP_WRITE_SEQ.load(Relaxed);
+            let end = next + 200;
+            let pid = std::process::id();
+            let names: Vec<_> = (next..end)
+                .map(|seq| svc.staging_path().join(format!("{pid}.{seq}.tmp")))
+                .collect();
+            for name in &names {
+                lay(name);
+            }
+            (names, end)
+        }
+
+        set_usual_umask();
+        let svc = LocalStorageService::new(tempdir()).expect("create svc");
+        let object = svc.root.join("f").join("k");
+
+        let (files, end) = take_next_names(&svc, |name| {
+            fs::write(name, b"planted").expect("plant a file");
+            set_mode(name, 0o666);
+        });
+        svc.put("f", "k", b"first", "text/plain")
+            .await
+            .expect("put past the files");
+        assert_eq!(fs::read(&object).expect("read"), b"first");
+        assert_eq!(mode_of(&object), "600");
+        for file in &files {
+            assert_eq!(fs::read(file).expect("a planted file stays"), b"planted");
+            assert_eq!(mode_of(file), "666");
+        }
+        assert!(
+            TEMP_WRITE_SEQ.load(Relaxed) > end,
+            "no planted name was met"
+        );
+
+        let target = tempdir().join("target");
+        fs::write(&target, b"target").expect("write the links' target");
+        let (links, end) = take_next_names(&svc, |name| {
+            std::os::unix::fs::symlink(&target, name).expect("plant a link");
+        });
+        svc.put("f", "k", b"second", "text/plain")
+            .await
+            .expect("put past the links");
+        let metadata = fs::symlink_metadata(&object).expect("metadata");
+        assert!(metadata.is_file(), "the object is a file, not a link");
+        assert_eq!(fs::read(&object).expect("read"), b"second");
+        assert_eq!(mode_of(&object), "600");
+        assert_eq!(fs::read(&target).expect("read"), b"target");
+        for link in &links {
+            assert_eq!(fs::read_link(link).expect("a planted link stays"), target);
+        }
+        assert!(
+            TEMP_WRITE_SEQ.load(Relaxed) > end,
+            "no planted name was met"
+        );
+        fs::remove_dir_all(&svc.root).ok();
+    }
+
+    /// Every folder the service creates is the server's alone, as its files
+    /// are. The folders above the root are not the service's: they get the
+    /// default mode.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn created_folders_belong_to_the_server_alone() {
+        set_usual_umask();
+        let above = tempdir().join("above");
+        let svc = LocalStorageService::new(above.join("root")).expect("create svc");
+        assert_eq!(mode_of(&above), "755", "the folder above the root");
+        assert_eq!(mode_of(&svc.root), "700", "the root");
+        assert_eq!(mode_of(&svc.staging_path()), "700", "staging, from `new`");
+
+        fs::remove_dir(svc.staging_path()).expect("remove staging");
+        svc.put("photos", "2026/12/a.jpg", b"x", "image/jpeg")
+            .await
+            .expect("put");
+        assert_eq!(mode_of(&svc.staging_path()), "700", "staging, from a write");
+        for folder in ["photos", "photos/2026", "photos/2026/12"] {
+            assert_eq!(mode_of(&svc.root.join(folder)), "700", "{folder}");
+        }
+
+        svc.create_folder("docs/drafts", false)
+            .await
+            .expect("create_folder");
+        for folder in ["docs", "docs/drafts"] {
+            assert_eq!(mode_of(&svc.root.join(folder)), "700", "{folder}");
+        }
+    }
+
+    /// A folder that exists keeps its mode, whoever chose it: the root when
+    /// the service starts, and a folder under it when it is written to.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn existing_folders_keep_their_mode() {
+        let root = tempdir();
+        let folder = root.join("f");
+        fs::create_dir(&folder).expect("create_dir");
+        set_mode(&root, 0o750);
+        set_mode(&folder, 0o750);
+
+        let svc = LocalStorageService::new(&root).expect("create svc");
+        svc.create_folder("f", false).await.expect("create_folder");
+        svc.put("f", "k", b"x", "text/plain").await.expect("put");
+
+        assert_eq!(mode_of(&root), "750", "the root");
+        assert_eq!(mode_of(&folder), "750", "the folder");
     }
 
     /// Cursor mode: an empty cursor returns the first page plus a `next_cursor`;
@@ -1367,6 +1576,30 @@ mod tests {
             .expect("read staging")
             .collect();
         assert!(staged.is_empty(), "the staged temp file is removed");
+    }
+
+    /// Give the files and folders of this process the usual default modes, 0644
+    /// and 0755. A test of a mode then fails on every machine when the service
+    /// leaves that mode to the default; with a umask of 077 it would pass. The
+    /// umask is the whole process's, and no test here needs another one.
+    #[cfg(unix)]
+    fn set_usual_umask() {
+        // SAFETY: `umask` only swaps this process's mask, and cannot fail.
+        unsafe { libc::umask(0o022) };
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("set_permissions");
+    }
+
+    /// Permission bits of the file or folder at `path`, in octal.
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let metadata = fs::metadata(path).expect("metadata");
+        format!("{:o}", metadata.permissions().mode() & 0o777)
     }
 
     /// Tests of this process that have taken a tempdir.

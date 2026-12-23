@@ -4,6 +4,35 @@
 
 ### Breaking changes
 
+- **On SQLite and Cloudflare D1 long lists and long text filters fit D1's
+  limits:** 100 bound values in a statement and 50 bytes in a `LIKE` or
+  `GLOB` pattern. A caller that compares the SQL text or its parameters sees
+  the new forms. Short lists and short prefixes keep theirs, and PostgreSQL's
+  are unchanged.
+  - `In` with more than 25 elements: `col IN (SELECT +value FROM
+    json_each(?))`, the list bound as its JSON text. D1 counts each element
+    as one row read, and takes a list of at most 2,000,000 bytes. A list
+    that holds a number which is not a 64-bit integer stays one bound value
+    per element, whatever its length. In a list bound as JSON text an integer
+    above 2^53 also finds a floating-point value that it equals only after
+    rounding.
+  - `ContainsIgnoreCase`: `instr(lower(col), lower(?)) > 0`. A search text
+    that holds a NUL is searched for literally; before, reading stopped at
+    the NUL.
+  - `StartsWith` with a `GLOB` pattern of more than 50 bytes: `col >= ?
+    COLLATE BINARY AND col < ? COLLATE BINARY AND substr(col, 1, length(?))
+    = ? COLLATE BINARY`, the range of the texts that begin with the prefix.
+    An index with the default `BINARY` collation serves it, as it serves the
+    pattern.
+  - What counts against D1's 100 bound values in one statement: each element
+    of a list of up to 25, and of any list with a number which is not a
+    64-bit integer; one value for a longer list; one for a search text; one
+    for a prefix, or up to four for a long one.
+  - `introspect::build_list_tables_like` on SQLite: `name >= ?1 AND
+    name < ?2`, so it returns two parameters (one when no text is above
+    every match, as for an empty prefix). Letter case is significant, as it
+    is on PostgreSQL: `App_` does not list `app_users`.
+
 - **Native SQLite's `query_raw` refuses SQL that is not exactly one
   statement** (rusqlite 0.32 -> 0.43, for RUSTSEC-2026-0459 in the bundled
   SQLite). A second statement after the first was run silently dropped
@@ -161,6 +190,17 @@
     - Embedder `Context` implementations compile unchanged; return a record
       from `init_attempt_record` to have their contexts' calls attributed.
 
+- **On Unix, local storage writes every object with mode 0600 and creates
+  every folder with mode 0700.** Only the user the server runs as, and root,
+  can open them. This holds for `LocalStorageService`'s `put`,
+  `put_streaming` and `create_folder`, for the folders of a key, and for the
+  storage root when `new` creates it. Missing folders above the root get the
+  default mode. A folder that exists keeps its mode, and so does a stored
+  file until its key is written again.
+  - Migrate: a program that reads the storage root itself, such as a web
+    server or a backup job, has to run as the server's user or as root, or
+    read the objects through the storage block.
+
 - **The inspector serves two data routes, and its UI renders the
   runtime's types as they are.** `wafer-run/inspector` answers
   `{mount}/app` and `{mount}/webmcp` with data; every other path, the mount
@@ -196,6 +236,41 @@
     a JSON array. A present but malformed value, or a role list naming no
     roles, fails Init with
     `InvalidArgument` where it fell back to the default.
+
+- **A response is sent with a status from 200 to 599, and under 204, 205 or
+  304 without a body.** That is what the Fetch standard's `Response` takes,
+  the one a browser and a Cloudflare Worker answer with. It now holds for
+  every terminal, in the HTTP codec and in the embedder JSON.
+  - `wafer_block::http_codec` takes a `resp.status` in `200..=599` (it took
+    `100..=999`). Any other value is unsendable, as one that is not a number
+    already was: `classify_response_meta` refuses it, `resolve_status`
+    ignores it, the response is the `unsendable_response` 500, a flow step
+    that answers it fails with `Internal`, and the embedder JSON encodes an
+    `Internal` error.
+  - A `Complete`, `Halt` or `Error` with status 204, 205 or 304 is sent with
+    that status, its headers and its cookies, and without a body or a
+    `Content-Type`. A 304 carries its `ETag` and `Cache-Control`. The
+    embedder JSON's `respond` and `halt` do the same, with an empty `body`
+    or `body_base64`. The length of a body left out is logged at `warn`.
+  - An embedder's host sends an `error` with such a status without a body
+    too, and where its platform tells an empty body from none, it passes
+    none: `wafer.h`, the Go SDK's `Result` and the Node addon's `run` say so.
+  - `open_response` answers a stream declared under such a status at its
+    first chunk with bytes, without the body, and cancels the producer. A
+    stream that ends before one is answered by its terminal: an error stays
+    that error. An empty first chunk no longer sends the head: the response
+    waits for the first byte or the end. A `resp.content_length` that is
+    malformed, or that the body does not keep, no longer makes it a 500.
+  - In a flow, such a status stays until a later step has a body. That body
+    (a response, collected or streamed, or the array of an `each` step) is
+    sent with its own step's status or 200, no longer with the earlier one.
+    A later step that answers without a body and names no status leaves the
+    earlier one in place, as it leaves a 201 or a 404.
+  - Added: `http_codec::status_allows_body(status)`, `false` for 204, 205
+    and 304, for an adapter whose platform tells an empty body from none.
+  - Migrate: answer with a status from 200 to 599, and answer anything that
+    has a body under another status than 204, 205 or 304. A flow that has to
+    answer 204 whatever its steps' bodies hold answers it in its last step.
 
 - **A declaration is never copied to be described: `registered_blocks()`
   lends the runtime's `Arc`s, and the discovery generators take them.**
@@ -2467,6 +2542,14 @@
 
 ### Added
 
+- `wafer_block_sqlite::service::StatementLimits`: the most one statement may
+  ask of SQLite, in bound values, bytes of a `LIKE`/`GLOB` pattern, bytes of
+  one value and bytes of the statement. `StatementLimits::D1` holds
+  Cloudflare D1's documented limits (100, 50, 2,000,000 and 100,000).
+  `SQLiteDatabaseService::open_with_limits` and `open_in_memory_with_limits`
+  open a service that holds its write connection and every reader to them, so
+  a native test refuses what D1 refuses. `open` and `open_in_memory` keep
+  SQLite's own limits.
 - Typed catalog reads for a database browser, so its reads stop going
   through `query_raw`: `database.catalog_tables`, `database.catalog_columns`
   and `database.catalog_row_count` (`ServiceOp::DATABASE_CATALOG_*`, in
@@ -3170,6 +3253,19 @@
 
 ### Fixed
 
+- `storage.put` sends an object's bytes as a MessagePack byte string, so a
+  request is as large as the object plus a few dozen bytes, whatever the
+  bytes are. The Rust types stay the same, and old and new guests and hosts
+  work together in every combination: `wire::storage::PutRequest::data`
+  still decodes from an array of numbers, and a host of an earlier version
+  reads the byte string. A JSON guest sends an array of numbers, as before.
+  Text is refused, as before; the error now names both forms, and the
+  `storage@v1` schema describes the array.
+- The schemas in `wafer_block::interfaces`, which the inspector shows,
+  describe bytes as they are sent. The request `body` of `network.do` and
+  `network.do_streaming` and the `bytes` that `crypto.random_bytes` answers
+  with are arrays of numbers from 0 to 255. `storage.get` and `network.do`
+  answer with raw bytes, in the chunk after the header.
 - **`validate_all_block_configs` logs one line per call, not one per
   block.** When the config source failed, the validator wrote a line per
   config-declaring block, each with the source's error text. A source that

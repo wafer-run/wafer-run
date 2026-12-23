@@ -110,6 +110,12 @@ func (e *WaferError) Error() string {
 // crosses this boundary, even when the block built its terminal from the
 // request message. A Drop maps to a bodiless 204 that carries its Meta's
 // headers and cookies.
+//
+// A response with status 204, 205 or 304 has no body. A Respond or Halt with
+// one of them carries an empty Body or BodyBase64 and no "resp.content_type".
+// Send an Error with one of them the same way: no body, no Content-Type.
+// Where the platform tells an empty body from none, as Fetch's Response does,
+// pass none.
 type Result struct {
 	Action     Action            `json:"action"`
 	Body       string            `json:"body,omitempty"`

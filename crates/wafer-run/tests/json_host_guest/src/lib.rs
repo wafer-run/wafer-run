@@ -18,6 +18,9 @@
 //!                    JSON, then the raw object bytes)
 //!   test.storage_escape — storage.get with a `..` key that would climb out of
 //!                    the granted folder; body = the take_error JSON
+//!   test.storage_text — storage.put with its `data` as text, then storage.get
+//!                    of the same key; body = both take_error JSONs, joined
+//!                    with a newline
 //!   test.config    — config.get; body = the frame
 //!   test.error     — ensure_table, then database.get of a missing id;
 //!                    body = the take_error JSON
@@ -244,6 +247,23 @@ pub extern "C" fn __wafer_handle(ptr: i32, len: i32) -> i64 {
             r#"{"folder":"notes","key":"../../other"}"#,
         );
         return respond(&err, JSON);
+    }
+
+    // Before `test.storage` for the same reason.
+    if text.contains("test.storage_text") {
+        // Base64 where the wire has an array of numbers. The read that follows
+        // shows whether anything was stored at the key.
+        let (_, _, put_err) = call(
+            STORAGE,
+            "storage.put",
+            r#"{"folder":"notes","key":"b.txt","data":"aGk=","content_type":"text/plain"}"#,
+        );
+        let (_, _, get_err) = call(
+            STORAGE,
+            "storage.get",
+            r#"{"folder":"notes","key":"b.txt"}"#,
+        );
+        return respond(&[&put_err[..], b"\n", &get_err[..]].concat(), "text/plain");
     }
 
     if text.contains("test.storage") {

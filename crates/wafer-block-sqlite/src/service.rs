@@ -1,7 +1,9 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use base64ct::{Base64, Encoding};
-use rusqlite::{types::Value as SqlValue, Connection, OpenFlags, Row, TransactionBehavior};
+use rusqlite::{
+    limits::Limit, types::Value as SqlValue, Connection, OpenFlags, Row, TransactionBehavior,
+};
 use wafer_block_macro::wafer_async_trait;
 #[cfg(test)]
 use wafer_core::interfaces::database::service::{pk, DataType};
@@ -43,6 +45,54 @@ pub struct SQLiteDatabaseService {
     schema_cache: SchemaCache,
 }
 
+/// The most one statement may ask of SQLite: a statement past any of these
+/// fails with an error.
+///
+/// The library's own limits are far higher than those of a host that serves
+/// SQLite to many tenants. A service opened with that host's limits
+/// ([`SQLiteDatabaseService::open_with_limits`],
+/// [`SQLiteDatabaseService::open_in_memory_with_limits`]) refuses natively
+/// what the host would refuse, so a test over it needs no deployment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatementLimits {
+    /// Values bound to one statement.
+    pub bound_values: i32,
+    /// Bytes in the pattern of a `LIKE` or a `GLOB`, checked when a row
+    /// reaches it.
+    pub like_pattern_bytes: i32,
+    /// Bytes in one string, `BLOB` or row.
+    pub value_bytes: i32,
+    /// Bytes in the text of one statement.
+    pub statement_bytes: i32,
+}
+
+impl StatementLimits {
+    /// Cloudflare D1's documented limits.
+    pub const D1: Self = Self {
+        bound_values: 100,
+        like_pattern_bytes: 50,
+        value_bytes: 2_000_000,
+        statement_bytes: 100_000,
+    };
+
+    /// Hold every later statement on `db` to these limits.
+    fn apply_to(self, db: &Connection) -> Result<(), DatabaseError> {
+        for (limit, most) in [
+            (Limit::SQLITE_LIMIT_VARIABLE_NUMBER, self.bound_values),
+            (
+                Limit::SQLITE_LIMIT_LIKE_PATTERN_LENGTH,
+                self.like_pattern_bytes,
+            ),
+            (Limit::SQLITE_LIMIT_LENGTH, self.value_bytes),
+            (Limit::SQLITE_LIMIT_SQL_LENGTH, self.statement_bytes),
+        ] {
+            db.set_limit(limit, most)
+                .map_err(|e| step_error("set statement limits", &e))?;
+        }
+        Ok(())
+    }
+}
+
 /// Apply the standard connection PRAGMAs: WAL journaling, foreign-key
 /// enforcement, and a 5s busy timeout. Failures are logged but non-fatal
 /// so callers always get a usable service.
@@ -81,7 +131,23 @@ impl SQLiteDatabaseService {
     /// write worker serves reads then) rather than failing the service,
     /// matching the PRAGMA warn-and-continue policy above.
     pub fn open(path: &str) -> Result<Self, DatabaseError> {
+        Self::open_file(path, None)
+    }
+
+    /// [`open`](Self::open), with the write connection and every reader held
+    /// to `limits`.
+    pub fn open_with_limits(path: &str, limits: StatementLimits) -> Result<Self, DatabaseError> {
+        Self::open_file(path, Some(limits))
+    }
+
+    /// The one body of [`open`](Self::open) and
+    /// [`open_with_limits`](Self::open_with_limits); `None` leaves SQLite's
+    /// own limits.
+    fn open_file(path: &str, limits: Option<StatementLimits>) -> Result<Self, DatabaseError> {
         let conn = Connection::open(path).map_err(|e| step_error("open database", &e))?;
+        if let Some(limits) = limits {
+            limits.apply_to(&conn)?;
+        }
         apply_pragmas(&conn);
 
         let mut readers = Vec::new();
@@ -96,6 +162,9 @@ impl SQLiteDatabaseService {
                     | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             ) {
                 Ok(rconn) => {
+                    if let Some(limits) = limits {
+                        limits.apply_to(&rconn)?;
+                    }
                     if let Err(e) = rconn.execute_batch("PRAGMA busy_timeout=5000;") {
                         tracing::warn!(error = %e, "failed to set reader busy_timeout");
                     }
@@ -125,8 +194,19 @@ impl SQLiteDatabaseService {
         Ok(Self::new(conn))
     }
 
+    /// [`open_in_memory`](Self::open_in_memory), with the connection held to
+    /// `limits`.
+    pub fn open_in_memory_with_limits(limits: StatementLimits) -> Result<Self, DatabaseError> {
+        let conn =
+            Connection::open_in_memory().map_err(|e| step_error("open in-memory database", &e))?;
+        limits.apply_to(&conn)?;
+        Ok(Self::new(conn))
+    }
+
     /// Number of dedicated read-only reader connections this service opened
-    /// (`0` for [`open_in_memory`](Self::open_in_memory) / [`new`](Self::new)).
+    /// (`0` for [`open_in_memory`](Self::open_in_memory),
+    /// [`open_in_memory_with_limits`](Self::open_in_memory_with_limits) and
+    /// [`new`](Self::new)).
     /// `pub` so external tests — in particular the file-backed conformance
     /// invocation in `tests/conformance.rs` — can assert they are actually
     /// exercising the read/write-split configuration rather than silently
@@ -2308,6 +2388,210 @@ mod tests {
         }
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    // -----------------------------------------------------------------------
+    // Statement limits
+    // -----------------------------------------------------------------------
+
+    /// `sql` run once on the write connection and once on each reader (the
+    /// write connection again for a service that has none).
+    async fn on_each_connection(
+        svc: &SQLiteDatabaseService,
+        sql: &str,
+        values: &[serde_json::Value],
+    ) -> Vec<Result<Vec<Record>, DatabaseError>> {
+        let mut answers = vec![
+            svc.run_execute_returning(sql, values, JsonColumns::NONE)
+                .await,
+        ];
+        // Reads take the readers in turn, so this many reach each of them.
+        for _ in 0..svc.reader_count().max(1) {
+            answers.push(DatabaseService::query_raw(svc, sql, values).await);
+        }
+        answers
+    }
+
+    /// Every connection of a service opened with [`StatementLimits::D1`],
+    /// the write connection and each reader, takes a statement at each of
+    /// the four limits and refuses one just past it.
+    #[tokio::test]
+    async fn a_service_opened_with_d1s_limits_refuses_what_d1_refuses() {
+        let path = tempdb_path("d1-limits");
+        let in_memory =
+            SQLiteDatabaseService::open_in_memory_with_limits(StatementLimits::D1).unwrap();
+        let file_backed =
+            SQLiteDatabaseService::open_with_limits(path.to_str().unwrap(), StatementLimits::D1)
+                .unwrap();
+        assert!(
+            file_backed.reader_count() > 0,
+            "file-backed service must open reader workers"
+        );
+
+        let values = |n: i32| -> Vec<serde_json::Value> { (0..n).map(Into::into).collect() };
+        let a_list = |n: usize| format!("SELECT 1 WHERE 1 IN ({})", vec!["?"; n].join(","));
+        let text = |bytes: usize| -> Vec<serde_json::Value> { vec!["a".repeat(bytes).into()] };
+        let a_statement = |bytes: usize| {
+            let select = "SELECT 1";
+            format!("{select}{}", " ".repeat(bytes - select.len()))
+        };
+        let like = "SELECT 1 WHERE 'a' LIKE ?".to_string();
+        let one_value = "SELECT length(?)".to_string();
+        // A statement at a limit, the same past it, and SQLite's refusal.
+        let cases = [
+            (
+                (a_list(100), values(100)),
+                (a_list(101), values(101)),
+                "too many SQL variables",
+            ),
+            (
+                (like.clone(), text(50)),
+                (like, text(51)),
+                "LIKE or GLOB pattern too complex",
+            ),
+            (
+                (one_value.clone(), text(2_000_000)),
+                (one_value, text(2_000_001)),
+                "string or blob too big",
+            ),
+            (
+                (a_statement(100_000), Vec::new()),
+                (a_statement(100_001), Vec::new()),
+                "statement too long",
+            ),
+        ];
+
+        for svc in [&in_memory, &file_backed] {
+            for ((at_sql, at_values), (past_sql, past_values), refusal) in &cases {
+                for answer in on_each_connection(svc, at_sql, at_values).await {
+                    answer.unwrap_or_else(|e| panic!("at the limit of {refusal:?}: {e}"));
+                }
+                for answer in on_each_connection(svc, past_sql, past_values).await {
+                    let err = answer.expect_err(refusal);
+                    assert!(err.to_string().contains(refusal), "{refusal}: {err}");
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The ids of the rows of `table` whose `field` starts with `prefix`.
+    async fn ids_with_prefix(
+        svc: &SQLiteDatabaseService,
+        table: &str,
+        field: &str,
+        prefix: &str,
+    ) -> Vec<String> {
+        let opts = ListOptions {
+            filters: vec![Filter {
+                field: field.to_string(),
+                operator: FilterOp::StartsWith,
+                value: serde_json::json!(prefix),
+            }],
+            sort: vec![SortField {
+                field: "id".to_string(),
+                desc: false,
+            }],
+            ..ListOptions::default()
+        };
+        let found = DatabaseService::list(svc, table, &opts)
+            .await
+            .unwrap_or_else(|e| panic!("prefix {prefix:?}: {e}"));
+        found.records.into_iter().map(|r| r.id).collect()
+    }
+
+    /// D1 takes a pattern of 50 bytes. A prefix whose pattern has 50 and one
+    /// whose pattern has 51 both run on a service with D1's limits, and find
+    /// the texts that start with them and no other.
+    #[tokio::test]
+    async fn prefixes_around_d1s_pattern_limit_find_their_rows() {
+        let svc = SQLiteDatabaseService::open_in_memory_with_limits(StatementLimits::D1).unwrap();
+        let b = |n: usize| "b".repeat(n);
+        // Each pair: a pattern of 50 bytes, its `*` included, then one of 51.
+        let prefixes = [
+            b(49),
+            b(50),
+            // `é` is one character of two bytes.
+            b(47) + "é",
+            b(48) + "é",
+            // An escaped `*` is three bytes.
+            b(46) + "*",
+            b(47) + "*",
+        ];
+        let texts: Vec<String> = prefixes
+            .iter()
+            .flat_map(|prefix| {
+                let mut head = prefix.clone();
+                let last = head.pop().expect("a prefix is not empty");
+                [
+                    prefix.clone(),
+                    format!("{prefix}/x"),
+                    format!("{}/x", prefix.to_uppercase()),
+                    // The characters right below and right above the last one.
+                    format!("{head}{}", char::from_u32(last as u32 - 1).unwrap()),
+                    format!("{head}{}", char::from_u32(last as u32 + 1).unwrap()),
+                ]
+            })
+            .collect();
+        let rows = texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| serde_json::json!({ "id": format!("{i:02}"), "path": text }));
+        seed_rows(&svc, "files", rows.collect()).await;
+
+        for prefix in &prefixes {
+            let wanted: Vec<String> = texts
+                .iter()
+                .enumerate()
+                .filter(|(_, text)| text.starts_with(prefix.as_str()))
+                .map(|(i, _)| format!("{i:02}"))
+                .collect();
+            assert_eq!(
+                ids_with_prefix(&svc, "files", "path", prefix).await,
+                wanted,
+                "{prefix:?}"
+            );
+        }
+    }
+
+    /// A prefix is compared with the text of a date column.
+    #[tokio::test]
+    async fn a_prefix_finds_the_dates_that_begin_with_it() {
+        let svc = make_test_svc();
+        let table = Table {
+            name: "events".into(),
+            columns: vec![
+                pk("id"),
+                Column::new("starts_at", DataType::DateTime).null(),
+                Column::new("created_at", DataType::Text).null(),
+                Column::new("updated_at", DataType::Text).null(),
+            ],
+            indexes: Vec::new(),
+            primary_key: Vec::new(),
+            unique_keys: Vec::new(),
+        };
+        DatabaseService::ensure_schema_table(&svc, &table)
+            .await
+            .unwrap();
+        for (id, starts_at) in [
+            ("e1", "1850-01-01T00:00:00Z"),
+            ("e2", "2025-12-31T00:00:00Z"),
+            ("e3", "2026-01-01T00:00:00Z"),
+            ("e4", "2026-12-24T00:00:00Z"),
+            ("e5", "2029-06-01T00:00:00Z"),
+        ] {
+            let mut row = std::collections::HashMap::new();
+            row.insert("id".to_string(), serde_json::json!(id));
+            row.insert("starts_at".to_string(), serde_json::json!(starts_at));
+            DatabaseService::create(&svc, "events", row).await.unwrap();
+        }
+        for (prefix, found) in [("2029", &["e5"][..]), ("19", &[]), ("2026", &["e3", "e4"])] {
+            assert_eq!(
+                ids_with_prefix(&svc, "events", "starts_at", prefix).await,
+                found,
+                "{prefix:?}"
+            );
+        }
     }
 
     // -----------------------------------------------------------------------

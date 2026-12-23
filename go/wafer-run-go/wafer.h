@@ -199,6 +199,12 @@ char* wafer_register_block(WaferRuntime* w,
  * object, "continue" the follow-up message's "kind". "drop" is a bodiless
  * 204: its meta holds only headers and cookies.
  *
+ * A response with status 204, 205 or 304 has no body. A "respond" or "halt"
+ * with one of them carries an empty body and no "resp.content_type". Send an
+ * "error" with one of them the same way: no body, no Content-Type. Where the
+ * platform tells an empty body from none, as Fetch's Response does, pass
+ * none.
+ *
  * The result pointer is freed by the FFI after the callback returns.
  */
 int wafer_run(WaferRuntime* w,
