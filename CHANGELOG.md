@@ -4,15 +4,6 @@
 
 ### Breaking changes
 
-- **On Unix, local storage writes every object with mode 0600.** Only the
-  user the server runs as, and root, can open the file. This holds for
-  `LocalStorageService`'s `put` and `put_streaming`, and for a key that is
-  written again. A file stored by an earlier version keeps its mode until
-  then.
-  - Migrate: a program that reads the storage root itself, such as a web
-    server or a backup job, has to run as the server's user or as root, or
-    read the objects through the storage block.
-
 - **Native SQLite's `query_raw` refuses SQL that is not exactly one
   statement** (rusqlite 0.32 -> 0.43, for RUSTSEC-2026-0459 in the bundled
   SQLite). A second statement after the first was run silently dropped
@@ -124,6 +115,17 @@
       event)`.
     - Embedder `Context` implementations compile unchanged; return a record
       from `init_attempt_record` to have their contexts' calls attributed.
+
+- **On Unix, local storage writes every object with mode 0600 and creates
+  every folder with mode 0700.** Only the user the server runs as, and root,
+  can open them. This holds for `LocalStorageService`'s `put`,
+  `put_streaming` and `create_folder`, for the folders of a key, and for the
+  storage root when `new` creates it. Missing folders above the root get the
+  default mode. A folder that exists keeps its mode, and so does a stored
+  file until its key is written again.
+  - Migrate: a program that reads the storage root itself, such as a web
+    server or a backup job, has to run as the server's user or as root, or
+    read the objects through the storage block.
 
 - **The inspector serves two data routes, and its UI renders the
   runtime's types as they are.** `wafer-run/inspector` answers
