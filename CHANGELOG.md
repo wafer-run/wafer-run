@@ -19,12 +19,20 @@
     `Content-Type`. A 304 carries its `ETag` and `Cache-Control`. The
     embedder JSON's `respond` and `halt` do the same, with an empty `body`
     or `body_base64`. Body bytes left out are logged at `warn`.
-  - `open_response` answers a stream declared under such a status as soon as
-    its producer begins a body, without that body, and cancels the producer.
+  - `open_response` answers a stream declared under such a status at its
+    first chunk with bytes, without the body, and cancels the producer. A
+    stream that ends before one is answered by its terminal: an error stays
+    that error.
+  - In a flow, such a status stays until a later step has a body. That body
+    (a response, collected or streamed, or the array of an `each` step) is
+    sent with its own step's status or 200, no longer with the earlier one.
+    A later step that answers without a body and names no status leaves the
+    earlier one in place, as it leaves a 201 or a 404.
   - Added: `http_codec::status_allows_body(status)`, `false` for 204, 205
     and 304, for an adapter whose platform tells an empty body from none.
   - Migrate: answer with a status from 200 to 599, and answer anything that
-    has a body under another status than 204, 205 or 304.
+    has a body under another status than 204, 205 or 304. A flow that has to
+    answer 204 whatever its steps' bodies hold answers it in its last step.
 
 - **Native SQLite's `query_raw` refuses SQL that is not exactly one
   statement** (rusqlite 0.32 -> 0.43, for RUSTSEC-2026-0459 in the bundled

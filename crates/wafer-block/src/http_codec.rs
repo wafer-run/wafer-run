@@ -1052,8 +1052,8 @@ pub enum OpenedResponse {
     /// its body is answered without that body instead, and its producer is
     /// cancelled: when its leading meta cannot be sent, by an error stream
     /// that renders as [`unsendable_response`]; when its status allows no
-    /// body ([`status_allows_body`]), by a complete response of that meta
-    /// alone.
+    /// body ([`status_allows_body`]) and the body has a byte, by a complete
+    /// response of that meta alone.
     Buffered(OutputStream),
 }
 
@@ -1238,16 +1238,18 @@ impl Stream for StreamedBody {
 ///   enforces it);
 /// - `body`: the rest of the stream, the first chunk included.
 ///
-/// Everything else is [`OpenedResponse::Buffered`], with the stream exactly
-/// as it was: no streaming declaration (a buffered response has no leading
-/// meta), or a declaration followed by a terminal before any body (an empty
-/// stream renders as the short buffered response it is).
+/// Everything else is [`OpenedResponse::Buffered`], with a stream that
+/// collects to exactly what this one would have: no streaming declaration (a
+/// buffered response has no leading meta), or a declaration followed by a
+/// terminal before any body (an empty stream renders as the short buffered
+/// response it is).
 ///
-/// A streaming declaration under a status that allows no body, whose
-/// producer begins one, is answered at once and without it, as
+/// Under a status that allows no body, the first chunk with bytes decides.
+/// When it comes, the response is answered at once and without the body, as
 /// [`OpenedResponse::Buffered`] of the leading meta alone; the producer's
 /// stream, which may never end, is dropped (logged at `warn`), which cancels
-/// it.
+/// it. A stream that ends before it is answered by its terminal, like any
+/// other that ends before its body: empty chunks are not one.
 ///
 /// A streaming declaration whose leading meta holds an entry no transport can
 /// send — or a [`META_RESP_CONTENT_LENGTH`] that is not a decimal `u64` — is
@@ -1262,12 +1264,17 @@ pub async fn open_response(mut output: OutputStream) -> OpenedResponse {
     }
     let status = resolve_status(&meta, 200);
     if !status_allows_body(status) {
-        tracing::warn!(
-            status,
-            "HTTP boundary: the status allows no body; the streamed one was dropped and its \
-             producer cancelled"
-        );
-        return OpenedResponse::Buffered(OutputStream::respond_with_meta(Vec::new(), meta));
+        let late_meta = skip_empty_chunks(&mut output).await;
+        if matches!(output.peek().await, Some(StreamEvent::Chunk(_))) {
+            tracing::warn!(
+                status,
+                "HTTP boundary: the status allows no body; the streamed one was dropped and its \
+                 producer cancelled"
+            );
+            return OpenedResponse::Buffered(OutputStream::respond_with_meta(Vec::new(), meta));
+        }
+        output.prepend(meta.into_iter().chain(late_meta).map(StreamEvent::Meta));
+        return OpenedResponse::Buffered(output);
     }
     let head = headers_from_meta(&meta).and_then(|headers| Ok((headers, content_length(&meta)?)));
     let (mut headers, content_length) = match head {
@@ -1340,10 +1347,9 @@ enum DeclaredLength {
 /// its first chunk.
 ///
 /// A declared `0` is checked to the terminal now, because a transport never
-/// polls a zero-length body: empty chunks are consumed, `Meta` events are
-/// kept in place, and the stream is left on the terminal.
+/// polls a zero-length body: its empty chunks are consumed, and its `Meta`
+/// events are left on the stream, in front of the terminal.
 async fn check_declared_length(output: &mut OutputStream, declared: u64) -> DeclaredLength {
-    use futures::StreamExt;
     if declared > 0 {
         return match output.peek().await {
             Some(StreamEvent::Chunk(first)) if first.len() as u64 > declared => {
@@ -1352,26 +1358,34 @@ async fn check_declared_length(output: &mut OutputStream, declared: u64) -> Decl
             _ => DeclaredLength::Fits,
         };
     }
-    let mut skipped_meta = Vec::new();
-    let found = loop {
+    let late_meta = skip_empty_chunks(output).await;
+    let found = match output.peek().await {
+        Some(StreamEvent::Chunk(_)) => DeclaredLength::Exceeded(body_exceeds_content_length()),
+        Some(StreamEvent::Complete { .. }) => DeclaredLength::Fits,
+        _ => DeclaredLength::NoBody,
+    };
+    output.prepend(late_meta.into_iter().map(StreamEvent::Meta));
+    found
+}
+
+/// Read `output` up to its first chunk with bytes, or to its end: the next
+/// event is that chunk, the terminal, or none (a stream without a terminal).
+///
+/// The empty chunks before it are consumed. The entries of the `Meta` events
+/// among them are returned, for the caller to put back
+/// ([`OutputStream::prepend`]).
+async fn skip_empty_chunks(output: &mut OutputStream) -> Vec<MetaEntry> {
+    use futures::StreamExt;
+    let mut meta = Vec::new();
+    loop {
+        meta.extend(output.take_leading_meta().await);
         match output.peek().await {
             Some(StreamEvent::Chunk(bytes)) if bytes.is_empty() => {
                 output.next().await;
             }
-            Some(StreamEvent::Meta(_)) => {
-                if let Some(event) = output.next().await {
-                    skipped_meta.push(event);
-                }
-            }
-            Some(StreamEvent::Chunk(_)) => {
-                break DeclaredLength::Exceeded(body_exceeds_content_length())
-            }
-            Some(StreamEvent::Complete { .. }) => break DeclaredLength::Fits,
-            _ => break DeclaredLength::NoBody,
+            _ => return meta,
         }
-    };
-    output.prepend(skipped_meta);
-    found
+    }
 }
 
 fn body_exceeds_content_length() -> InvalidResponseMeta {
@@ -2684,24 +2698,6 @@ mod tests {
                     StreamEvent::Meta(entry(META_RESP_STATUS, "202")),
                 ])
             }),
-            // A status without a body: the terminal still decides, by its
-            // error or by the headers it adds.
-            Box::new(|| {
-                events_stream(vec![
-                    StreamEvent::Meta(marker()),
-                    StreamEvent::Meta(entry(META_RESP_STATUS, "204")),
-                    StreamEvent::Error(Box::new(WaferError::new(ErrorCode::NotFound, "gone"))),
-                ])
-            }),
-            Box::new(|| {
-                events_stream(vec![
-                    StreamEvent::Meta(marker()),
-                    StreamEvent::Meta(entry(META_RESP_STATUS, "304")),
-                    StreamEvent::Complete {
-                        meta: vec![entry("resp.header.ETag", "\"v1\"")],
-                    },
-                ])
-            }),
         ];
         for make in cases {
             let opened = buffered(open_response(make()).await);
@@ -2712,33 +2708,75 @@ mod tests {
         }
     }
 
+    /// Under a status without a body, a stream that ends before its first
+    /// byte is answered by its terminal, as collecting it would: an error
+    /// stays that error, and the headers a `Complete` adds go out. An empty
+    /// chunk is no byte, and the meta sent after one still counts.
+    #[tokio::test]
+    async fn a_status_without_a_body_leaves_a_stream_without_a_byte_to_its_terminal() {
+        let late = StreamEvent::Meta(entry("resp.header.Cache-Control", "max-age=60"));
+        let gone = StreamEvent::Error(Box::new(WaferError::new(ErrorCode::NotFound, "gone")));
+        let complete = StreamEvent::Complete {
+            meta: vec![entry("resp.header.ETag", "\"v1\"")],
+        };
+        for status in ["204", "205", "304"] {
+            for before in [
+                vec![],
+                vec![chunk(b"")],
+                vec![chunk(b""), late.clone(), chunk(b"")],
+            ] {
+                for (terminal, expected) in [(&gone, "404"), (&complete, status)] {
+                    let mut events = vec![
+                        StreamEvent::Meta(marker()),
+                        StreamEvent::Meta(entry(META_RESP_STATUS, status)),
+                    ];
+                    events.extend(before.iter().cloned());
+                    events.push(terminal.clone());
+
+                    let opened = open_response(events_stream(events.clone())).await;
+                    let parts = collect_http_response(buffered(opened)).await;
+                    assert_eq!(parts.status.to_string(), expected, "{events:?}");
+                    let collected = collect_http_response(events_stream(events.clone())).await;
+                    assert_eq!(parts, collected, "{events:?}");
+                }
+            }
+        }
+    }
+
     /// A stream declared under a status without a body is answered at its
-    /// head, without the body its producer started, and the producer is
-    /// cancelled.
+    /// first byte, without the body its producer started, and the producer
+    /// is cancelled.
     #[tokio::test]
     async fn a_status_without_a_body_is_never_streamed() {
-        let (stream, sink, cancel) = OutputStream::new_streaming();
-        sink.send_meta(entry(META_RESP_STATUS, "204"))
-            .await
-            .unwrap();
-        sink.send_meta(sse_meta()).await.unwrap();
-        sink.send_meta(entry("resp.header.X-Frame-Options", "DENY"))
-            .await
-            .unwrap();
-        sink.send_chunk(b"data: one\n\n".to_vec()).await.unwrap();
-        // `sink` stays alive and never sends a terminal: the producer of an
-        // open-ended stream.
-        let parts = collect_http_response(buffered(open_live(stream).await)).await;
-        assert_eq!(
-            parts,
-            HttpResponseParts {
-                status: 204,
-                headers: vec![("X-Frame-Options".to_string(), "DENY".to_string())],
-                body: Vec::new(),
+        for chunks in [
+            vec![b"data: one\n\n".to_vec()],
+            vec![Vec::new(), Vec::new(), b"data: one\n\n".to_vec()],
+        ] {
+            let (stream, sink, cancel) = OutputStream::new_streaming();
+            sink.send_meta(entry(META_RESP_STATUS, "204"))
+                .await
+                .unwrap();
+            sink.send_meta(sse_meta()).await.unwrap();
+            sink.send_meta(entry("resp.header.X-Frame-Options", "DENY"))
+                .await
+                .unwrap();
+            for chunk in chunks {
+                sink.send_chunk(chunk).await.unwrap();
             }
-        );
-        assert!(cancel.is_cancelled());
-        drop(sink);
+            // `sink` stays alive and never sends a terminal: the producer of
+            // an open-ended stream.
+            let opened = buffered(open_live(stream).await);
+            assert!(cancel.is_cancelled());
+            assert_eq!(
+                collect_http_response(opened).await,
+                HttpResponseParts {
+                    status: 204,
+                    headers: vec![("X-Frame-Options".to_string(), "DENY".to_string())],
+                    body: Vec::new(),
+                }
+            );
+            drop(sink);
+        }
     }
 
     /// Leading meta no transport can send fails closed before the head, with

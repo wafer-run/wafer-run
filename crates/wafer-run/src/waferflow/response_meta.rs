@@ -33,8 +33,9 @@ use std::collections::HashMap;
 use wafer_block::{
     core_types::MetaEntry,
     http_codec::{
-        classify_response_meta, cookie_id, CookieId, InvalidResponseMeta, InvalidResponseMetaKind,
-        ResponseMetaPart, BODY_RESPONSE_HEADERS, META_RESP_CONTENT_LENGTH, META_RESP_STREAM,
+        classify_response_meta, cookie_id, status_allows_body, CookieId, InvalidResponseMeta,
+        InvalidResponseMetaKind, ResponseMetaPart, BODY_RESPONSE_HEADERS, META_RESP_CONTENT_LENGTH,
+        META_RESP_STREAM,
     },
     meta::META_RESP_COOKIE_PREFIX,
 };
@@ -234,23 +235,46 @@ pub(crate) type ResponderRecord = HashMap<String, Vec<MetaEntry>>;
 /// The response-meta keys that describe a response's body to the transport
 /// rather than being headers: the streaming marker and the declared length
 /// (`wafer_block::http_codec`). They describe the body of the response that
-/// set them, so a later responding step's body never inherits them.
+/// set them, so a later response never inherits them ([`forget_body`]).
+///
+/// A status that allows no body (204, 205 or 304) is not one of them. It says
+/// that there is none, which stays right until a later response has one: only
+/// then is it removed with them.
 const BODY_HINTS: &[&str] = &[META_RESP_STREAM, META_RESP_CONTENT_LENGTH];
+
+/// Remove from the flow message `msg_meta` what an earlier response said of
+/// its body, because a later step's answer replaces it: the [`BODY_HINTS`],
+/// and, when that answer has a body (`has_body`), a status that allows none
+/// ([`status_allows_body`]), under which it would not be sent. Any other
+/// status stays until a later response sets its own.
+pub(super) fn forget_body(msg_meta: &mut Vec<MetaEntry>, has_body: bool) {
+    let contradicts_the_body = |e: &MetaEntry| {
+        matches!(
+            classify_response_meta(e),
+            Ok(Some(ResponseMetaPart::Status(status))) if !status_allows_body(status)
+        )
+    };
+    msg_meta.retain(|e| {
+        !BODY_HINTS.contains(&e.key.as_str()) && !(has_body && contradicts_the_body(e))
+    });
+}
 
 /// Lay a responding step's meta (`top`) over the flow message `msg_meta`
 /// and record what it wrote in `record`. What an entry displaced is
 /// resolved to middleware entries: a displaced entry an earlier responder
 /// wrote contributes the middleware entries IT displaced.
 ///
-/// A response replaces the flow's body, so the [`BODY_HINTS`] an earlier
-/// response left on the message are removed first: only `top`'s own
-/// describe the new body.
+/// The response replaces the flow's body, so what an earlier one left on the
+/// message about its own is removed first ([`forget_body`]): the
+/// [`BODY_HINTS`], and a status that allows no body if this response has one
+/// (`has_body`).
 pub(super) fn apply_response(
     record: &mut ResponderRecord,
     msg_meta: &mut Vec<MetaEntry>,
     top: Vec<MetaEntry>,
+    has_body: bool,
 ) {
-    msg_meta.retain(|e| !BODY_HINTS.contains(&e.key.as_str()));
+    forget_body(msg_meta, has_body);
     for written in overlay(msg_meta, top) {
         let middleware: Vec<MetaEntry> = written
             .displaced
@@ -477,9 +501,15 @@ mod tests {
                 e("resp.header.x-frame-options", "SAMEORIGIN"),
                 e("resp.set_cookie.0", "sid=resp; Path=/"),
             ],
+            true,
         );
         // A second responder over the first still resolves to the middleware.
-        apply_response(&mut record, &mut msg, vec![e("resp.header.VARY", "Cookie")]);
+        apply_response(
+            &mut record,
+            &mut msg,
+            vec![e("resp.header.VARY", "Cookie")],
+            true,
+        );
         assert_eq!(
             carried(&msg, &record),
             vec![
