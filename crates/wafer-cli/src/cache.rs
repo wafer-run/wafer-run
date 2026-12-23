@@ -190,9 +190,8 @@ impl Drop for CacheLock {
 #[cfg(test)]
 mod tests {
     use std::{
-        sync::{Arc, Mutex, OnceLock},
+        sync::{mpsc, Arc, Mutex, OnceLock},
         thread,
-        time::Instant,
     };
 
     use tempfile::tempdir;
@@ -292,30 +291,24 @@ mod tests {
         let tmp = tempdir().unwrap();
         let c = Arc::new(CacheRoot::at(tmp.path().to_path_buf()));
 
-        // Short test timeout via env var.
-        std::env::set_var(LOCK_TIMEOUT_ENV, "5");
+        // Taken before the second thread exists, so it is held when that
+        // thread asks for it, however late that is.
+        let first = c.acquire_lock().unwrap();
 
-        let c_first = Arc::clone(&c);
-        let first = thread::spawn(move || {
-            let g = c_first.acquire_lock().unwrap();
-            thread::sleep(Duration::from_millis(300));
-            drop(g);
+        let c_second = Arc::clone(&c);
+        let (acquired, second_acquired) = mpsc::channel();
+        let second = thread::spawn(move || {
+            let _lock = c_second.acquire_lock().unwrap();
+            acquired.send(()).unwrap();
         });
-
-        // Give thread 1 time to grab the lock.
-        thread::sleep(Duration::from_millis(50));
-
-        let t0 = Instant::now();
-        let _g2 = c.acquire_lock().unwrap();
-        let waited = t0.elapsed();
-        first.join().unwrap();
-
-        assert!(
-            waited >= Duration::from_millis(150),
-            "expected to block, waited only {waited:?}"
+        assert_eq!(
+            second_acquired.recv_timeout(Duration::from_millis(300)),
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "the second thread did not wait for the lock"
         );
 
-        std::env::remove_var(LOCK_TIMEOUT_ENV);
+        drop(first);
+        second.join().unwrap();
     }
 
     #[test]
