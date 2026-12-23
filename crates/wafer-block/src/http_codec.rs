@@ -12,7 +12,8 @@
 //! 1. [`action_for_http_method`] / [`try_action_for_http_method`] — the one
 //!    wire-contract table mapping HTTP methods to [`RequestAction`] names.
 //! 2. [`build_http_message`] — platform-neutral request-head → [`Message`]
-//!    builder (callers adapt their header type to an iterator of pairs).
+//!    builder (callers adapt their header type to an iterator of pairs). It
+//!    puts the request path into its one spelling, [`canonical_path`].
 //! 3. [`classify_response_meta`] / [`response_meta_parts`] — per-entry
 //!    response-meta classifier usable by both buffered and streaming
 //!    consumers (streaming adapters classify each `Meta` event as it
@@ -51,6 +52,7 @@ use std::{
 };
 
 use futures::stream::Stream;
+use percent_encoding::{percent_decode_str, percent_encode, AsciiSet, NON_ALPHANUMERIC};
 
 use crate::{
     core_types::{ErrorCode, Message, MetaEntry, WaferError},
@@ -70,8 +72,15 @@ use crate::{
 
 /// Raw HTTP method, normalized to uppercase (e.g. `GET`).
 pub const META_HTTP_METHOD: &str = "http.method";
-/// Request URI path as received (e.g. `/orgs/123`).
+/// Request path in its one spelling (see [`canonical_path`]): the same text
+/// as [`META_REQ_RESOURCE`].
 pub const META_HTTP_PATH: &str = "http.path";
+/// Request path as the transport received it. Routes match
+/// [`META_HTTP_PATH`]; this one is for a block that takes data out of the
+/// path which [`canonical_path`] changes, such as an embedded URL or a
+/// signature over the path as sent, and for logs. Like
+/// [`META_HTTP_RAW_QUERY`], it reaches a WASM guest unchanged.
+pub const META_HTTP_RAW_PATH: &str = "http.raw_path";
 /// Raw (undecoded) query string, without the leading `?`.
 pub const META_HTTP_RAW_QUERY: &str = "http.raw_query";
 /// Remote peer address as observed by the transport.
@@ -127,6 +136,89 @@ pub fn action_for_http_method(method: &str) -> &'static str {
 }
 
 // ---------------------------------------------------------------------------
+// The one spelling of a request path
+// ---------------------------------------------------------------------------
+
+/// Every byte a path segment holds only as an escape: each that is no RFC 3986
+/// `pchar`, and `*`, the one `pchar` with a meaning in a route pattern
+/// (`/**`).
+const ESCAPED_IN_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~')
+    .remove(b'!')
+    .remove(b'$')
+    .remove(b'&')
+    .remove(b'\'')
+    .remove(b'(')
+    .remove(b')')
+    .remove(b'+')
+    .remove(b',')
+    .remove(b';')
+    .remove(b'=')
+    .remove(b':')
+    .remove(b'@');
+
+/// The one spelling of a request path. Every way to write the same path
+/// gives the same text, so a route, a block and a WASM guest that compare a
+/// path all see the same one.
+///
+/// - A character that a segment may hold as it is (RFC 3986 `pchar`), other
+///   than `*`, is written as it is: letters, digits and `-._~!$&'()+,;=:@`.
+///   `/%40me` is `/@me`.
+/// - Every other character is written as an escape with capital hex digits:
+///   `/a b` is `/a%20b`, `/caf%c3%a9` is `/caf%C3%A9`, and an escaped `/`
+///   stays `%2F`, inside its segment. A `*` is `%2A`, because in a route
+///   pattern it is the wildcard (`/**`). A `%` that starts no escape is the
+///   character `%`, so `%25`.
+/// - Empty segments are merged, and `.` and `..` segments are resolved (RFC
+///   3986 §5.2.4): `/a//b` is `/a/b` and `/a/../b` is `/b`. A trailing slash
+///   is kept.
+///
+/// A path that does not start with `/`, such as the `*` of `OPTIONS *`, is
+/// returned as it is.
+///
+/// [`build_http_message`] writes every request path this way. Code that
+/// compares a request path with a path of its own, or that writes a request
+/// path into a [`Message`] itself, passes its path through here first; a
+/// route pattern goes through [`crate::canonical_pattern`].
+pub fn canonical_path(path: &str) -> String {
+    canonical_segments(path, canonical_segment)
+}
+
+/// [`canonical_path`] with each segment written by `write`.
+pub(crate) fn canonical_segments<'a>(path: &'a str, write: impl Fn(&'a str) -> String) -> String {
+    let Some(rest) = path.strip_prefix('/') else {
+        return path.to_string();
+    };
+    let mut segments = Vec::new();
+    let mut ends_in_slash = false;
+    for segment in rest.split('/').map(write) {
+        ends_in_slash = matches!(segment.as_str(), "" | "." | "..");
+        match segment.as_str() {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            _ => segments.push(segment),
+        }
+    }
+    let mut canonical: String = segments.iter().flat_map(|s| ["/", s.as_str()]).collect();
+    if ends_in_slash {
+        canonical.push('/');
+    }
+    canonical
+}
+
+/// One segment of [`canonical_path`]: the bytes it spells, each written as
+/// it is where a segment may hold it and as an escape where not.
+pub(crate) fn canonical_segment(segment: &str) -> String {
+    let bytes: Vec<u8> = percent_decode_str(segment).collect();
+    percent_encode(&bytes, ESCAPED_IN_SEGMENT).to_string()
+}
+
+// ---------------------------------------------------------------------------
 // Request head → Message
 // ---------------------------------------------------------------------------
 
@@ -138,10 +230,12 @@ pub fn action_for_http_method(method: &str) -> &'static str {
 /// the message — it flows separately via an input stream.
 ///
 /// Produces, in order:
-/// - `kind` = `{METHOD}:{path}` (method uppercased);
+/// - `kind` = `{METHOD}:{path}` (method uppercased, path in its one spelling:
+///   [`canonical_path`]);
 /// - `http.*` transport meta ([`META_HTTP_METHOD`], [`META_HTTP_PATH`],
-///   [`META_HTTP_RAW_QUERY`], [`META_HTTP_REMOTE_ADDR`],
-///   [`META_HTTP_CONTENT_TYPE`], [`META_HTTP_HOST`]);
+///   [`META_HTTP_RAW_PATH`], [`META_HTTP_RAW_QUERY`],
+///   [`META_HTTP_REMOTE_ADDR`], [`META_HTTP_CONTENT_TYPE`],
+///   [`META_HTTP_HOST`]);
 /// - normalized request meta ([`META_REQ_ACTION`] via
 ///   [`action_for_http_method`], [`META_REQ_RESOURCE`],
 ///   [`META_REQ_CLIENT_IP`], [`META_REQ_CONTENT_TYPE`]) so downstream blocks
@@ -150,6 +244,12 @@ pub fn action_for_http_method(method: &str) -> &'static str {
 /// - each query parameter decoded via `url::form_urlencoded` (`+` → space,
 ///   `%XX`, invalid sequences passed through) into **both**
 ///   [`META_HTTP_QUERY_PREFIX`]`{key}` and [`META_REQ_QUERY_PREFIX`]`{key}`.
+///
+/// `path` is the request path as the transport received it, without the
+/// query: only [`META_HTTP_RAW_PATH`] holds that text. The kind,
+/// [`META_HTTP_PATH`] and [`META_REQ_RESOURCE`] all hold
+/// [`canonical_path`]`(path)`, so a reader of any of them sees the path the
+/// router matched.
 ///
 /// `raw_query` is the query string without the leading `?` (empty when the
 /// URL has none).
@@ -178,6 +278,8 @@ where
     V: AsRef<str>,
 {
     let method = method.to_ascii_uppercase();
+    let raw_path = path;
+    let path = canonical_path(raw_path);
     let mut msg = Message::new(format!("{method}:{path}"));
 
     // One entry per lowercased name, in first-occurrence order, repeated
@@ -205,7 +307,8 @@ where
 
     // HTTP-specific meta.
     msg.set_meta(META_HTTP_METHOD, &method);
-    msg.set_meta(META_HTTP_PATH, path);
+    msg.set_meta(META_HTTP_PATH, &path);
+    msg.set_meta(META_HTTP_RAW_PATH, raw_path);
     msg.set_meta(META_HTTP_RAW_QUERY, raw_query);
     msg.set_meta(META_HTTP_REMOTE_ADDR, remote_addr);
     msg.set_meta(META_HTTP_CONTENT_TYPE, &content_type);
@@ -1551,6 +1654,7 @@ mod tests {
         assert_eq!(msg.kind, "POST:/things");
         assert_eq!(msg.get_meta(META_HTTP_METHOD), "POST");
         assert_eq!(msg.get_meta(META_HTTP_PATH), "/things");
+        assert_eq!(msg.get_meta(META_HTTP_RAW_PATH), "/things");
         assert_eq!(msg.get_meta(META_HTTP_RAW_QUERY), "a=1&b=hello+world");
         assert_eq!(msg.get_meta(META_HTTP_REMOTE_ADDR), "1.2.3.4");
         assert_eq!(msg.get_meta(META_HTTP_CONTENT_TYPE), "text/plain");
@@ -1589,6 +1693,123 @@ mod tests {
         assert_eq!(msg.get_meta(META_HTTP_CONTENT_TYPE), "");
         assert_eq!(msg.get_meta(META_HTTP_HOST), "");
         assert_eq!(msg.get_meta(META_HTTP_RAW_QUERY), "");
+    }
+
+    /// Every key a path is read from holds its one spelling; the path as
+    /// received is beside them.
+    #[test]
+    fn build_http_message_writes_the_path_in_its_one_spelling() {
+        for (received, path) in [("//things/%7e%c3%a9%2f", "/things/~%C3%A9%2F"), ("*", "*")] {
+            let msg = build_http_message(
+                "OPTIONS",
+                received,
+                "",
+                "::1",
+                std::iter::empty::<(&str, &str)>(),
+            );
+            assert_eq!(msg.kind, format!("OPTIONS:{path}"));
+            assert_eq!(msg.path(), path);
+            assert_eq!(msg.get_meta(META_HTTP_PATH), path);
+            assert_eq!(msg.get_meta(META_HTTP_RAW_PATH), received);
+        }
+    }
+
+    // -- the one spelling of a request path ----------------------------------
+
+    #[test]
+    fn canonical_path_gives_every_spelling_the_same_text() {
+        for (written, canonical) in [
+            // What a segment may hold is written as it is.
+            ("/%64ocs", "/docs"),
+            ("/%40me", "/@me"),
+            ("/-._~!$&'()+,;=:@", "/-._~!$&'()+,;=:@"),
+            (
+                "/x%2D%2E%5F%7E%21%24%26%27%28%29%2B%2C%3B%3D%3A%40",
+                "/x-._~!$&'()+,;=:@",
+            ),
+            // All but a `*`: in a route pattern it is the wildcard.
+            ("/x/**", "/x/%2A%2A"),
+            ("/x/%2A%2A", "/x/%2A%2A"),
+            ("/x/a*b", "/x/a%2Ab"),
+            // Everything else is an escape with capital digits.
+            ("/a%2fb", "/a%2Fb"),
+            ("/a%5cb", "/a%5Cb"),
+            ("/a b", "/a%20b"),
+            ("/a%20b", "/a%20b"),
+            ("/caf%c3%a9", "/caf%C3%A9"),
+            ("/café", "/caf%C3%A9"),
+            ("/%ff", "/%FF"),
+            (
+                "/\"<>[]\\^`{|}?#",
+                "/%22%3C%3E%5B%5D%5C%5E%60%7B%7C%7D%3F%23",
+            ),
+            ("/a\u{0}\u{1f}\u{7f}", "/a%00%1F%7F"),
+            // A `%` that starts no escape is a `%`.
+            ("/100%", "/100%25"),
+            ("/100%25", "/100%25"),
+            ("/%zz", "/%25zz"),
+            ("/%4", "/%254"),
+            ("/%%41", "/%25A"),
+            // One escape is one character: `%2541` is the text `%41`.
+            ("/%2541", "/%2541"),
+            // Empty segments are merged, a trailing slash stays.
+            ("//docs", "/docs"),
+            ("/docs//a", "/docs/a"),
+            ("/docs", "/docs"),
+            ("/docs/", "/docs/"),
+            ("/docs//", "/docs/"),
+            ("/", "/"),
+            ("//", "/"),
+            // Dot segments are resolved, escaped ones too.
+            ("/a/./b", "/a/b"),
+            ("/a/../b", "/b"),
+            ("/a//../b", "/b"),
+            ("/a/%2e%2E/b", "/b"),
+            ("/a/%2e/b", "/a/b"),
+            ("/../../a", "/a"),
+            ("/a/.", "/a/"),
+            ("/a/b/..", "/a/"),
+            ("/..", "/"),
+            // These are names.
+            ("/.well-known", "/.well-known"),
+            ("/a/...", "/a/..."),
+            ("/a/..%2fb", "/a/..%2Fb"),
+            // Not a path that starts with `/`.
+            ("*", "*"),
+            ("", ""),
+            ("example.com:443", "example.com:443"),
+        ] {
+            assert_eq!(canonical_path(written), canonical, "{written:?}");
+        }
+    }
+
+    /// Tried on every path of up to five characters that escapes, dot
+    /// segments and empty segments are made of: the result has no dot segment
+    /// and no empty one but the last, and going through again changes nothing.
+    #[test]
+    fn canonical_path_leaves_a_canonical_path_as_it_is() {
+        let mut written = vec![String::new()];
+        for _ in 0..5 {
+            written = written
+                .iter()
+                .flat_map(|s| ['/', '.', '%', '2', 'e', '5', ' '].map(|c| format!("{s}{c}")))
+                .chain(std::iter::once(String::new()))
+                .collect();
+        }
+        assert_eq!(written.len(), 19_608);
+        for rest in written {
+            let path = format!("/{rest}");
+            let canonical = canonical_path(&path);
+            assert_eq!(canonical_path(&canonical), canonical, "{path:?}");
+            let segments: Vec<&str> = canonical[1..].split('/').collect();
+            for (i, segment) in segments.iter().enumerate() {
+                let is_last = i + 1 == segments.len();
+                assert!(
+                    !matches!(*segment, "." | "..") && (is_last || !segment.is_empty()),
+                    "{path:?} gives {canonical:?}"
+                );
+            }
+        }
     }
 
     /// A header the request repeats — in any case — is one entry, its lines

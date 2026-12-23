@@ -170,7 +170,26 @@ mod bindings {
         ///
         /// Takes the flow ID and a JSON message string,
         /// `{"kind":"...","meta":[{"key":"...","value":"..."}]}` (both fields
-        /// required; `meta` may be `[]`). Returns a JSON result string:
+        /// required; `meta` may be `[]`).
+        ///
+        /// A request path goes into the message's `req.resource` entry, in its
+        /// one spelling:
+        /// - it starts with `/` and has no empty, `.` or `..` segment; a `/`
+        ///   at its end stays;
+        /// - in a segment, ASCII letters, digits and `-._~!$&'()+,;=:@` are
+        ///   written as they are, and every other byte as an escape with
+        ///   capital hex digits: `/@me` and `/caf%C3%A9`, not `/%40me` and
+        ///   `/caf%c3%a9`.
+        ///
+        /// A host that holds the path already escaped decodes each segment
+        /// once before it applies these rules: otherwise `%20` becomes
+        /// `%2520`, which is valid and names another file.
+        ///
+        /// Routes are compared with that text. Another spelling is not
+        /// converted: it can miss the route written for the path, and
+        /// `wafer-run/web` serves no file for it.
+        ///
+        /// Returns a JSON result string:
         /// `{"action":"respond|drop|error|continue|halt", ...,"meta":{...}}`.
         /// `respond` carries `body` (UTF-8) or `body_base64` (other bytes),
         /// `halt` always `body_base64`, `error`
