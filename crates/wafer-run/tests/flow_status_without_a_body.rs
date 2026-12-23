@@ -1,7 +1,9 @@
 //! A status that allows no body (204, 205 or 304) says of the response that
-//! set it that there is none. In a flow it stays, as every other status
-//! does, until a later step sets its own or has a body: that body is sent,
-//! with the later step's own status or 200. Read as a transport reads a flow
+//! set it that there is none. In a flow it stays, like any status, until a
+//! later step sets its own. Unlike the others, it also goes when a later step
+//! has a body: that body is sent, with its own step's status or 200.
+//!
+//! The tests read a flow's answer as a transport does
 //! (`http_codec::open_response`).
 
 use std::sync::Arc;
@@ -16,9 +18,8 @@ use wafer_run::*;
 /// Answers what its input asks for.
 struct Answer;
 
-#[derive(serde::Deserialize)]
+#[derive(Default, serde::Deserialize)]
 #[serde(default)]
-#[derive(Default)]
 struct Asked {
     /// The status, when the answer names one.
     status: Option<u16>,
