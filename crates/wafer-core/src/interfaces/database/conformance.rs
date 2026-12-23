@@ -227,8 +227,9 @@ async fn reset(svc: &dyn DatabaseService, table: &Table) {
 /// ([`pk_int`]) filling the id of every create path; `count`/`sum` across the full
 /// [`FilterOp`] surface; `ContainsIgnoreCase` text search (`%`, `_` and `\`
 /// literal, ASCII letter case ignored, a non-string value matching nothing);
-/// the `StartsWith` prefix (literal, letter case significant); an `In` list, a
-/// search text and a prefix longer than Cloudflare D1's statement limits;
+/// the `StartsWith` prefix (literal, letter case significant); `In` lists of
+/// any length, and a search text and a prefix longer than the pattern
+/// Cloudflare D1 takes;
 /// `list` (filter, sort, limit, offset, projection,
 /// OR-group `filter_tree`, `total_count`, and pages over a tied sort key
 /// ordered by the primary key — single-column, composite, or none);
@@ -1404,19 +1405,23 @@ async fn check_starts_with(svc: &dyn DatabaseService) {
 // ---------------------------------------------------------------------------
 
 /// A filter finds its rows whatever the size of its value: a list of 200
-/// values, a search text of 60 bytes and a prefix of 60 bytes. Cloudflare D1
-/// takes 100 bound values in a statement and 50 bytes in a `LIKE` or `GLOB`
-/// pattern; a SQLite service opened with those limits stands in for it.
+/// values, a search text of 60 bytes, a prefix of 60 bytes, and 40 prefixes in
+/// one group. Cloudflare D1 takes 100 bound values in a statement and 50 bytes
+/// in a `LIKE` or `GLOB` pattern; a SQLite service opened with those limits
+/// stands in for it.
 ///
-/// Also what [`FilterOp::In`] makes of its elements on every backend: a
-/// `NULL` one and a repeated one add nothing, a number finds the text that is
-/// its digits and no other, and an empty list finds no row.
+/// Also what [`FilterOp::In`] makes of its elements on every backend, whatever
+/// the length of the list: a `NULL` one and a repeated one add nothing, a
+/// number finds the text that is its digits and no other, a date and a decimal
+/// find the rows that hold them, and an empty list finds no row.
 async fn check_filters_of_any_size(svc: &dyn DatabaseService) {
     let table = Table {
         name: "conf_filter_size".to_string(),
         columns: vec![
             pk("id"),
             Column::new("label", DataType::Text).null(),
+            Column::new("starts_at", DataType::DateTime).null(),
+            Column::new("amount", DataType::Float).null(),
             Column::new("created_at", DataType::Text).null(),
             Column::new("updated_at", DataType::Text).null(),
         ],
@@ -1440,13 +1445,57 @@ async fn check_filters_of_any_size(svc: &dyn DatabaseService) {
         format!("{prefix}cat.png"),
         format!("{}0cat.png", &prefix[..59]),
     ];
+    let dates = [
+        "2026-12-21T08:00:00Z",
+        "2026-12-22T08:00:00Z",
+        "2026-12-23T08:00:00Z",
+    ];
+    // All but the last two are decimals that SQLite 3.45 reads back from a
+    // JSON text as the number next to them.
+    let amounts = [
+        51.386768,
+        16.479908,
+        910.84769,
+        951.06644,
+        868.28519,
+        529.942971,
+        589.396096,
+        999.219538,
+        868.24018132466,
+        218.21054721422,
+        396.88502507842,
+        24.429268397385,
+        772.982694481387,
+        385.730392941801,
+        125.672987036456,
+        984.202815965149,
+        357.880096809506,
+        445.813471369138,
+        34.2142212977522,
+        217.197400463628,
+        477.1380193544571,
+        332.5367011365623,
+        367.5421270351695,
+        354.2460760360498,
+        710.473090673483,
+        905.101176663535,
+        0.1,
+        19.99,
+    ];
     let id = |i: usize| format!("id-{i:03}");
-    // Every row past the labels leaves `label` NULL.
+    let ids = |range: std::ops::Range<usize>| range.map(id).collect::<Vec<_>>();
+    // Each column is filled from the first row on, and NULL past its values.
     let rows = (0..250)
         .map(|i| {
             let mut data = row([("id", serde_json::json!(id(i)))]);
             if let Some(label) = labels.get(i) {
                 data.insert("label".to_string(), serde_json::json!(label));
+            }
+            if let Some(date) = dates.get(i) {
+                data.insert("starts_at".to_string(), serde_json::json!(date));
+            }
+            if let Some(amount) = amounts.get(i) {
+                data.insert("amount".to_string(), serde_json::json!(amount));
             }
             data
         })
@@ -1464,7 +1513,7 @@ async fn check_filters_of_any_size(svc: &dyn DatabaseService) {
         ..Default::default()
     };
 
-    let wanted: Vec<String> = (0..200).map(id).collect();
+    let wanted = ids(0..200);
     let page = svc
         .list(
             "conf_filter_size",
@@ -1482,22 +1531,54 @@ async fn check_filters_of_any_size(svc: &dyn DatabaseService) {
     );
     assert_eq!(page.total_count, 200, "every value of the list counts");
 
-    let matching = |operator: FilterOp, value: serde_json::Value| async move {
-        svc.list("conf_filter_size", &by_id("label", operator, value))
+    let matching = |field: &'static str, operator: FilterOp, value: serde_json::Value| async move {
+        svc.list("conf_filter_size", &by_id(field, operator, value))
             .await
-            .expect("a filter on the text column")
+            .unwrap_or_else(|e| panic!("a filter on {field}: {e}"))
             .records
             .into_iter()
             .map(|r| r.id)
             .collect::<Vec<_>>()
     };
+    // SQLite and D1 bind a list of 25 elements one by one and a list of 26 as
+    // one value. `padded` lengthens a list with values no row holds.
+    let padded = |list: serde_json::Value, len: usize, other: fn(usize) -> String| {
+        let mut list = list.as_array().expect("a list").clone();
+        list.extend((list.len()..len).map(|i| serde_json::json!(other(i))));
+        serde_json::Value::Array(list)
+    };
+    for len in [4, 25, 26] {
+        let labels = serde_json::json!([7, "x", null, "x"]);
+        assert_eq!(
+            matching(
+                "label",
+                FilterOp::In,
+                padded(labels, len, |i| format!("none {i}"))
+            )
+            .await,
+            [id(0), id(2)],
+            "{len} elements: `7` finds \"7\" but not \"07\"; NULL and the second \"x\" add nothing"
+        );
+        let days = serde_json::json!([dates[2], null, dates[0], dates[2]]);
+        assert_eq!(
+            matching(
+                "starts_at",
+                FilterOp::In,
+                padded(days, len, |i| format!("2030-01-{i:02}T08:00:00Z"))
+            )
+            .await,
+            [id(0), id(2)],
+            "{len} elements: a date finds its row"
+        );
+    }
     assert_eq!(
-        matching(FilterOp::In, serde_json::json!([7, "x", null, "x"])).await,
-        [id(0), id(2)],
-        "`7` finds \"7\" but not \"07\"; NULL and the second \"x\" add nothing"
+        matching("amount", FilterOp::In, serde_json::json!(amounts)).await,
+        ids(0..amounts.len()),
+        "each of {} decimals finds its row",
+        amounts.len()
     );
     assert_eq!(
-        matching(FilterOp::In, serde_json::json!([])).await,
+        matching("label", FilterOp::In, serde_json::json!([])).await,
         Vec::<String>::new(),
         "an empty list finds no row"
     );
@@ -1512,14 +1593,43 @@ async fn check_filters_of_any_size(svc: &dyn DatabaseService) {
         })
         .collect();
     assert_eq!(
-        matching(FilterOp::ContainsIgnoreCase, serde_json::json!(other_case)).await,
+        matching(
+            "label",
+            FilterOp::ContainsIgnoreCase,
+            serde_json::json!(other_case)
+        )
+        .await,
         [id(3)],
         "all 60 letters are searched for, in either case"
     );
     assert_eq!(
-        matching(FilterOp::StartsWith, serde_json::json!(prefix)).await,
+        matching("label", FilterOp::StartsWith, serde_json::json!(prefix)).await,
         [id(6)],
         "all 60 bytes of the prefix are compared"
+    );
+
+    let group = ids(100..140)
+        .into_iter()
+        .map(|prefix| FilterTree::Leaf(filt("id", FilterOp::StartsWith, serde_json::json!(prefix))))
+        .collect();
+    let found = svc
+        .list(
+            "conf_filter_size",
+            &ListOptions {
+                filter_tree: Some(vec![FilterTree::Any(group)]),
+                sort: vec![SortField {
+                    field: "id".to_string(),
+                    desc: false,
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("a group of 40 prefixes");
+    assert_eq!(
+        found.records.into_iter().map(|r| r.id).collect::<Vec<_>>(),
+        ids(100..140),
+        "each of the 40 prefixes finds its row"
     );
 }
 

@@ -4,22 +4,26 @@
 
 ### Breaking changes
 
-- **On SQLite and Cloudflare D1 the filters `In`, `ContainsIgnoreCase` and
-  `StartsWith` bind their value whole.** A list of more than 100 values, and
-  a search text or prefix of more than 50 bytes, work on D1. A caller that
-  compares the SQL text or its parameters sees the new forms; PostgreSQL's
+- **On SQLite and Cloudflare D1 long lists and long text filters fit D1's
+  limits:** 100 bound values in a statement and 50 bytes in a `LIKE` or
+  `GLOB` pattern. A caller that compares the SQL text or its parameters sees
+  the new forms. Short lists and short prefixes keep theirs, and PostgreSQL's
   are unchanged.
-  - `In`: `col IN (SELECT +value FROM json_each(?))`, the list bound as its
-    JSON text. A number in the list finds the text that is its digits, as
-    before. D1 counts each element as one row read, and still refuses a list
-    of more than 2,000,000 bytes.
+  - `In` with more than 25 elements: `col IN (SELECT +value FROM
+    json_each(?))`, the list bound as its JSON text. D1 counts each element
+    as one row read, and takes a list of at most 2,000,000 bytes. A list
+    that holds a number which is not a 64-bit integer stays one bound value
+    per element, whatever its length.
   - `ContainsIgnoreCase`: `instr(lower(col), lower(?)) > 0`.
-  - `StartsWith`: `col >= ? COLLATE BINARY AND col < ? COLLATE BINARY AND
-    substr(col, 1, length(?)) = ? COLLATE BINARY`, the range of texts that
-    begin with the prefix. It binds the prefix three times and the end of
-    the range once. An index with the default `BINARY` collation serves it,
-    as before. It is for a text column, as it is on PostgreSQL: a column of
-    numbers is no longer compared by its digits.
+  - `StartsWith` with a `GLOB` pattern of more than 50 bytes: `col >= ?
+    COLLATE BINARY AND col < ? COLLATE BINARY AND substr(col, 1, length(?))
+    = ? COLLATE BINARY`, the range of the texts that begin with the prefix.
+    An index with the default `BINARY` collation serves it, as it serves the
+    pattern.
+  - What counts against D1's 100 bound values in one statement: each element
+    of a list of up to 25, and of any list with a number which is not a
+    64-bit integer; one value for a longer list; one for a search text; one
+    for a prefix, or up to four for a long one.
   - `introspect::build_list_tables_like` on SQLite: `name >= ?1 AND
     name < ?2`, so it returns two parameters (one when no text is above
     every match, as for an empty prefix). Letter case is significant, as it

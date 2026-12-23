@@ -925,11 +925,9 @@ mod tests {
             .iter()
             .map(json_to_sql_value)
             .collect::<Vec<_>>();
-        // The list is one value, its JSON text.
-        assert_eq!(
-            params,
-            [SqlValue::Text(r#"["active","pending"]"#.to_string())]
-        );
+        assert_eq!(params.len(), 2);
+        assert_eq!(params[0], SqlValue::Text("active".to_string()));
+        assert_eq!(params[1], SqlValue::Text("pending".to_string()));
     }
 
     #[test]
@@ -2475,6 +2473,125 @@ mod tests {
             }
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// The ids of the rows of `table` whose `field` starts with `prefix`.
+    async fn ids_with_prefix(
+        svc: &SQLiteDatabaseService,
+        table: &str,
+        field: &str,
+        prefix: &str,
+    ) -> Vec<String> {
+        let opts = ListOptions {
+            filters: vec![Filter {
+                field: field.to_string(),
+                operator: FilterOp::StartsWith,
+                value: serde_json::json!(prefix),
+            }],
+            sort: vec![SortField {
+                field: "id".to_string(),
+                desc: false,
+            }],
+            ..ListOptions::default()
+        };
+        let found = DatabaseService::list(svc, table, &opts)
+            .await
+            .unwrap_or_else(|e| panic!("prefix {prefix:?}: {e}"));
+        found.records.into_iter().map(|r| r.id).collect()
+    }
+
+    /// D1 takes a pattern of 50 bytes. A prefix whose pattern has 50 and one
+    /// whose pattern has 51 both run on a service with D1's limits, and find
+    /// the texts that start with them and no other.
+    #[tokio::test]
+    async fn prefixes_around_d1s_pattern_limit_find_their_rows() {
+        let svc = SQLiteDatabaseService::open_in_memory_with_limits(StatementLimits::D1).unwrap();
+        let b = |n: usize| "b".repeat(n);
+        // Each pair: a pattern of 50 bytes, its `*` included, then one of 51.
+        let prefixes = [
+            b(49),
+            b(50),
+            // `é` is one character of two bytes.
+            b(47) + "é",
+            b(48) + "é",
+            // An escaped `*` is three bytes.
+            b(46) + "*",
+            b(47) + "*",
+        ];
+        let texts: Vec<String> = prefixes
+            .iter()
+            .flat_map(|prefix| {
+                let mut head = prefix.clone();
+                let last = head.pop().expect("a prefix is not empty");
+                [
+                    prefix.clone(),
+                    format!("{prefix}/x"),
+                    format!("{}/x", prefix.to_uppercase()),
+                    // The characters right below and right above the last one.
+                    format!("{head}{}", char::from_u32(last as u32 - 1).unwrap()),
+                    format!("{head}{}", char::from_u32(last as u32 + 1).unwrap()),
+                ]
+            })
+            .collect();
+        let rows = texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| serde_json::json!({ "id": format!("{i:02}"), "path": text }));
+        seed_rows(&svc, "files", rows.collect()).await;
+
+        for prefix in &prefixes {
+            let wanted: Vec<String> = texts
+                .iter()
+                .enumerate()
+                .filter(|(_, text)| text.starts_with(prefix.as_str()))
+                .map(|(i, _)| format!("{i:02}"))
+                .collect();
+            assert_eq!(
+                ids_with_prefix(&svc, "files", "path", prefix).await,
+                wanted,
+                "{prefix:?}"
+            );
+        }
+    }
+
+    /// A prefix is compared with the text of a date column.
+    #[tokio::test]
+    async fn a_prefix_finds_the_dates_that_begin_with_it() {
+        let svc = make_test_svc();
+        let table = Table {
+            name: "events".into(),
+            columns: vec![
+                pk("id"),
+                Column::new("starts_at", DataType::DateTime).null(),
+                Column::new("created_at", DataType::Text).null(),
+                Column::new("updated_at", DataType::Text).null(),
+            ],
+            indexes: Vec::new(),
+            primary_key: Vec::new(),
+            unique_keys: Vec::new(),
+        };
+        DatabaseService::ensure_schema_table(&svc, &table)
+            .await
+            .unwrap();
+        for (id, starts_at) in [
+            ("e1", "1850-01-01T00:00:00Z"),
+            ("e2", "2025-12-31T00:00:00Z"),
+            ("e3", "2026-01-01T00:00:00Z"),
+            ("e4", "2026-12-24T00:00:00Z"),
+            ("e5", "2029-06-01T00:00:00Z"),
+        ] {
+            let mut row = std::collections::HashMap::new();
+            row.insert("id".to_string(), serde_json::json!(id));
+            row.insert("starts_at".to_string(), serde_json::json!(starts_at));
+            DatabaseService::create(&svc, "events", row).await.unwrap();
+        }
+        for (prefix, found) in [("2029", &["e5"][..]), ("19", &[]), ("2026", &["e3", "e4"])] {
+            assert_eq!(
+                ids_with_prefix(&svc, "events", "starts_at", prefix).await,
+                found,
+                "{prefix:?}"
+            );
+        }
     }
 
     // -----------------------------------------------------------------------

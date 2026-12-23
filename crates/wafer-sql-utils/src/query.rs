@@ -1,6 +1,6 @@
 use sea_query::{
-    Asterisk, BinOper, Cond, Expr, ExprTrait, Func, InsertStatement, LikeExpr, Order, Query,
-    SelectStatement, UpdateStatement,
+    extension::sqlite::SqliteExpr, Asterisk, BinOper, Cond, Expr, ExprTrait, Func, InsertStatement,
+    LikeExpr, Order, Query, SelectStatement, UpdateStatement,
 };
 use wafer_block::db::{
     ColumnCompareOp, ColumnFilter, Filter, FilterOp, FilterTree, ListOptions, SortField,
@@ -35,19 +35,18 @@ pub(crate) fn predicate_on(left: Expr, filter: &Filter, backend: Backend) -> Exp
         FilterOp::IsNull => col.is_null(),
         FilterOp::IsNotNull => col.is_not_null(),
         FilterOp::In => match (&filter.value, backend) {
-            // The whole list is one bound value, its JSON text: D1 takes 100
-            // bound values in a statement, and a list may be longer.
-            // `json_each` answers a row per element. The unary `+` must stay:
-            // `value` itself is a column, and comparing a TEXT `col` with it
-            // converts neither side, so a number in the list would find no
-            // text. `+value` is an expression, and takes `col`'s affinity as
-            // a bound value does.
-            (serde_json::Value::Array(_), Backend::Sqlite) => Expr::cust_with_exprs(
-                "? IN (SELECT +value FROM json_each(?))",
-                [col, Expr::val(filter.value.to_string())],
-            ),
-            (serde_json::Value::Array(arr), Backend::Postgres) => {
-                let values: Vec<sea_query::Value> = arr.iter().map(json_to_sea_value).collect();
+            // The unary `+` must stay: `value` itself is a column, and
+            // comparing a TEXT `col` with it converts neither side, so a
+            // number in the list would find no text. `+value` is an
+            // expression, and takes `col`'s affinity as a bound value does.
+            (serde_json::Value::Array(list), Backend::Sqlite) if binds_as_json(list) => {
+                Expr::cust_with_exprs(
+                    "? IN (SELECT +value FROM json_each(?))",
+                    [col, Expr::val(filter.value.to_string())],
+                )
+            }
+            (serde_json::Value::Array(list), _) => {
+                let values: Vec<sea_query::Value> = list.iter().map(json_to_sea_value).collect();
                 col.is_in(values)
             }
             // Fail-safe: an `In` filter whose value isn't a JSON array is
@@ -96,9 +95,8 @@ pub(crate) fn predicate_on(left: Expr, filter: &Filter, backend: Backend) -> Exp
         FilterOp::StartsWith => match filter.value.as_str() {
             // A case-sensitive, literal prefix, in the form each planner can
             // serve from an index on `col`:
-            // - SQLite/D1: the range from the prefix up to the first text
-            //   above every text that starts with it (see
-            //   [`starts_with_on_sqlite`]).
+            // - SQLite/D1: a `GLOB` pattern, or for a long prefix the range
+            //   it stands for (see [`starts_with_on_sqlite`]).
             // - PostgreSQL: `col LIKE ? ESCAPE '\'` binding
             //   `<text, LIKE-escaped>%`. PostgreSQL's LIKE is case-sensitive,
             //   and a locale collation does not order text by its characters,
@@ -109,11 +107,12 @@ pub(crate) fn predicate_on(left: Expr, filter: &Filter, backend: Backend) -> Exp
             //   cannot see the pattern and gets no range on `col`; under
             //   `plan_cache_mode = auto` a prepared statement may switch to
             //   one after its fifth execution.
-            // An empty `text` matches every non-NULL row, so it narrows
-            // nothing on either.
+            // An empty `text` is the pattern `*` / `%`, which starts with a
+            // wildcard: every non-NULL row matches, with no index range on
+            // `col` (SQLite's optimisation needs a literal head).
             // A NUL cannot be matched: PostgreSQL text cannot hold one, and
-            // SQLite's `length` counts the characters before the first. Such
-            // a value matches nothing.
+            // SQLite's GLOB stops reading a pattern at the first NUL, which
+            // would cut the trailing `*` off. Such a value matches nothing.
             Some(text) if !text.contains('\0') => match backend {
                 Backend::Sqlite => starts_with_on_sqlite(col, text),
                 Backend::Postgres => {
@@ -157,29 +156,106 @@ fn escape_like(text: &str) -> String {
     out
 }
 
-/// `col` starts with `prefix`, case significant, on SQLite and D1:
+/// `text` with every GLOB metacharacter — `*`, `?` and `[` — wrapped in a
+/// one-character class (`[*]`, `[?]`, `[[]`), so each matches only itself.
+/// SQLite's GLOB has no escape character; `]` outside a class is already
+/// literal.
+fn escape_glob(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '*' | '?' | '[') {
+            out.push('[');
+            out.push(c);
+            out.push(']');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The number of values SQLite's planner takes `IN (SELECT …)` to hold,
+/// whatever it really holds (`whereLoopAddBtreeIndex` in its `where.c`).
+const PLANNER_SUBQUERY_VALUES: usize = 25;
+
+/// Whether `list` reaches SQLite and D1 as one bound value, its JSON text,
+/// rather than as one value per element. D1 takes 100 bound values in a
+/// statement, and a list may be longer.
+///
+/// Two kinds of list stay one value per element:
+///
+/// - One of up to [`PLANNER_SUBQUERY_VALUES`] elements. The planner would take
+///   the subquery that reads the JSON for longer than the list is, and could
+///   scan the table where a few searches of an index are cheaper. A list of
+///   one is even an `=` to it, so that an index on `(col, sort_key)` gives the
+///   order as well.
+/// - One with a number that is not a 64-bit integer, whatever its length.
+///   SQLite 3.45 reads some decimals in a JSON text back as the number next to
+///   them.
+fn binds_as_json(list: &[serde_json::Value]) -> bool {
+    list.len() > PLANNER_SUBQUERY_VALUES
+        && !list
+            .iter()
+            .any(|element| matches!(element, serde_json::Value::Number(n) if !n.is_i64()))
+}
+
+/// The longest `LIKE` or `GLOB` pattern Cloudflare D1 takes, in bytes.
+const D1_PATTERN_BYTES: usize = 50;
+
+/// `col` starts with `prefix`, on SQLite and D1: every character is literal,
+/// and letter case is significant whatever collation `col` is declared with.
+///
+/// Up to [`D1_PATTERN_BYTES`] of pattern:
+///
+/// ```sql
+/// col GLOB ?
+/// ```
+///
+/// binding `<prefix, GLOB-escaped>*`. GLOB compares characters exactly (plain
+/// LIKE ignores ASCII case there, and `PRAGMA case_sensitive_like` is per
+/// connection), and SQLite's LIKE/GLOB optimisation turns the literal head of
+/// the pattern into a range scan on an index with the default `BINARY`
+/// collation.
+///
+/// For a longer pattern, that range written out:
 ///
 /// ```sql
 /// col >= ? COLLATE BINARY AND col < ? COLLATE BINARY
 /// AND substr(col, 1, length(?)) = ? COLLATE BINARY
 /// ```
 ///
-/// The two bounds are `prefix` and its [`prefix_upper_bound`] (with none, the
-/// `<` is left out): a range an index on `col` with the default `BINARY`
-/// collation serves. On a column of texts the range alone is exact. `substr`
-/// is for what else a SQLite column may hold: a number or a `BLOB` can lie
-/// inside the range without starting with `prefix`. `COLLATE BINARY` keeps
-/// letter case significant on a column declared `NOCASE`.
+/// Its ends are `prefix` and the [`prefix_upper_bound`]; the upper one is left
+/// out when there is none, and when it [`could_be_a_number`]. `COLLATE BINARY`
+/// keeps case significant on a column declared `NOCASE`. `substr` is the exact
+/// check: with one end, or where SQLite reads `prefix` as a number, the range
+/// also holds texts that do not start with `prefix`.
 fn starts_with_on_sqlite(col: Expr, prefix: &str) -> Expr {
+    let pattern = format!("{}*", escape_glob(prefix));
+    if pattern.len() <= D1_PATTERN_BYTES {
+        return col.glob(Expr::val(pattern));
+    }
     let mut sql = String::from("? >= ? COLLATE BINARY");
     let mut operands = vec![col.clone(), Expr::val(prefix)];
-    if let Some(above) = prefix_upper_bound(prefix) {
+    if let Some(above) = prefix_upper_bound(prefix).filter(|above| !could_be_a_number(above)) {
         sql.push_str(" AND ? < ? COLLATE BINARY");
         operands.extend([col.clone(), Expr::val(above)]);
     }
     sql.push_str(" AND substr(?, 1, length(?)) = ? COLLATE BINARY");
     operands.extend([col, Expr::val(prefix), Expr::val(prefix)]);
     Expr::cust_with_exprs(sql, operands)
+}
+
+/// Whether SQLite could read `text` as a number: it holds only characters a
+/// number is written with, or white space SQLite skips around one (the space
+/// and `\t`, `\n`, `\x0b`, `\x0c`, `\r`; `char::is_ascii_whitespace` lacks
+/// `\x0b`).
+///
+/// SQLite compares a column of numeric affinity (a date, an integer or a real
+/// one) with such a text as with the number, and orders every text above every
+/// number. As the upper end of a range it would cut off all the texts.
+fn could_be_a_number(text: &str) -> bool {
+    text.chars()
+        .all(|c| matches!(c, '0'..='9' | '+' | '-' | '.' | 'e' | 'E' | ' ' | '\t'..='\r'))
 }
 
 /// The smallest text above every text that starts with `prefix`, in the
@@ -697,6 +773,7 @@ pub fn build_delete_where_returning(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::value::sea_value_to_json;
 
     fn eq_filter(field: &str, value: serde_json::Value) -> Filter {
         Filter {
@@ -986,33 +1063,85 @@ mod tests {
         }
     }
 
-    /// A list of any length is one bound value on SQLite and D1, and one per
-    /// element on Postgres.
-    #[test]
-    fn in_filter_binds_the_whole_list_once_on_sqlite() {
-        let filters = vec![Filter {
+    /// `DELETE FROM "t" WHERE "status" IN …` for `list`.
+    fn render_in(list: &[serde_json::Value], backend: Backend) -> crate::Statement {
+        let filters = [Filter {
             field: "status".into(),
             operator: FilterOp::In,
-            value: serde_json::json!(["it's \"new\"", 7, null]),
+            value: serde_json::json!(list),
         }];
-        let stmt = build_delete_where("t", &filters, Backend::Sqlite);
-        assert_eq!(
-            stmt.sql,
-            r#"DELETE FROM "t" WHERE "status" IN (SELECT +value FROM json_each(?))"#
-        );
-        assert_eq!(
-            stmt.values,
-            vec![sea_query::Value::from(
-                r#"["it's \"new\"",7,null]"#.to_string()
-            )]
-        );
+        build_delete_where("t", &filters, backend)
+    }
 
-        let stmt = build_delete_where("t", &filters, Backend::Postgres);
-        assert_eq!(
-            stmt.sql,
-            r#"DELETE FROM "t" WHERE "status" IN ($1, $2, $3)"#
-        );
-        assert_eq!(stmt.values.len(), 3);
+    /// `len` elements: a text with quotes, a number, a NULL, then plain texts.
+    fn mixed_list(len: usize) -> Vec<serde_json::Value> {
+        let head = [
+            serde_json::json!("it's \"new\""),
+            serde_json::json!(7),
+            serde_json::Value::Null,
+        ];
+        let tail = (0..).map(|i| serde_json::json!(format!("s{i}")));
+        head.into_iter().chain(tail).take(len).collect()
+    }
+
+    /// `list` bound one value per element.
+    fn one_value_each(list: &[serde_json::Value]) -> Vec<sea_query::Value> {
+        list.iter().map(json_to_sea_value).collect()
+    }
+
+    #[test]
+    fn in_filter_binds_a_long_list_as_one_value_on_sqlite() {
+        // Up to 25 elements, one value each.
+        for len in [1, 3, 25] {
+            let list = mixed_list(len);
+            let stmt = render_in(&list, Backend::Sqlite);
+            let marks = vec!["?"; len].join(", ");
+            assert_eq!(
+                stmt.sql,
+                format!(r#"DELETE FROM "t" WHERE "status" IN ({marks})"#)
+            );
+            assert_eq!(stmt.values, one_value_each(&list), "{len} elements");
+        }
+
+        // Above that, one value whatever the length.
+        for len in [26, 200] {
+            let list = mixed_list(len);
+            let stmt = render_in(&list, Backend::Sqlite);
+            assert_eq!(
+                stmt.sql,
+                r#"DELETE FROM "t" WHERE "status" IN (SELECT +value FROM json_each(?))"#
+            );
+            let text = serde_json::json!(list).to_string();
+            assert!(
+                text.starts_with(r#"["it's \"new\"",7,null,"s0","#),
+                "{text}"
+            );
+            assert_eq!(stmt.values, [sea_query::Value::from(text)]);
+        }
+
+        // Postgres always binds one value each.
+        let list = mixed_list(26);
+        let stmt = render_in(&list, Backend::Postgres);
+        assert!(stmt.sql.ends_with("$25, $26)"), "{}", stmt.sql);
+        assert_eq!(stmt.values, one_value_each(&list));
+    }
+
+    /// SQLite 3.45 reads some decimals in a JSON text back as the number next
+    /// to them, so a list that holds one never becomes a JSON text.
+    #[test]
+    fn in_filter_binds_decimals_one_by_one_on_sqlite() {
+        for decimal in [
+            serde_json::json!(51.386768),
+            // Beyond a 64-bit integer: SQLite reads it as a floating-point
+            // number too.
+            serde_json::json!(u64::MAX),
+        ] {
+            let mut list = mixed_list(200);
+            list.push(decimal);
+            let stmt = render_in(&list, Backend::Sqlite);
+            assert!(!stmt.sql.contains("json_each"), "{}", stmt.sql);
+            assert_eq!(stmt.values, one_value_each(&list));
+        }
     }
 
     #[test]
@@ -1175,34 +1304,21 @@ mod tests {
     }
 
     #[test]
-    fn starts_with_renders_a_range_on_sqlite_and_like_on_postgres() {
-        // SQLite: the prefix as it is and the text just above everything
-        // that starts with it. No character in either is a wildcard.
-        let text = r"a*?[]%_\B";
-        let (sql, values) = render_starts_with(serde_json::json!(text), Backend::Sqlite);
-        assert_eq!(
-            sql,
-            r#"DELETE FROM "t" WHERE "key" >= ? COLLATE BINARY AND "key" < ? COLLATE BINARY AND substr("key", 1, length(?)) = ? COLLATE BINARY"#
-        );
+    fn starts_with_renders_glob_on_sqlite_and_like_on_postgres() {
+        // SQLite: GLOB is case-sensitive (LIKE is not), every GLOB
+        // metacharacter in the text sits in a one-character class, and `*`
+        // ends the pattern. LIKE metacharacters are ordinary for GLOB.
+        let (sql, values) = render_starts_with(serde_json::json!(r"a*?[]%_\B"), Backend::Sqlite);
+        assert!(sql.contains(r#""key" GLOB ?"#), "SQLite: {sql}");
+        assert!(!sql.to_uppercase().contains("LIKE"), "SQLite: {sql}");
         assert_eq!(
             values,
-            [text, r"a*?[]%_\C", text, text].map(|v| sea_query::Value::from(v.to_string()))
-        );
-
-        // A prefix no text is above has no upper end.
-        let (sql, values) = render_starts_with(serde_json::json!(""), Backend::Sqlite);
-        assert_eq!(
-            sql,
-            r#"DELETE FROM "t" WHERE "key" >= ? COLLATE BINARY AND substr("key", 1, length(?)) = ? COLLATE BINARY"#
-        );
-        assert_eq!(
-            values,
-            ["", "", ""].map(|v| sea_query::Value::from(v.to_string()))
+            vec![sea_query::Value::from(r"a[*][?][[]]%_\B*".to_string())]
         );
 
         // Postgres: LIKE is case-sensitive; LIKE metacharacters are escaped
-        // and `%` ends the pattern. `*`, `?` and `[` are ordinary for LIKE.
-        let (sql, values) = render_starts_with(serde_json::json!(text), Backend::Postgres);
+        // and `%` ends the pattern. GLOB metacharacters are ordinary for LIKE.
+        let (sql, values) = render_starts_with(serde_json::json!(r"a*?[]%_\B"), Backend::Postgres);
         assert!(
             sql.contains(r#""key" LIKE $1 ESCAPE E'\\'"#),
             "Postgres: {sql}"
@@ -1211,6 +1327,52 @@ mod tests {
             values,
             vec![sea_query::Value::from(r"a*?[]\%\_\\B%".to_string())]
         );
+    }
+
+    /// D1 takes a pattern of 50 bytes, its escapes and its `*` included. A
+    /// longer one is written out as the range it stands for.
+    #[test]
+    fn starts_with_past_50_bytes_of_pattern_renders_a_range_on_sqlite() {
+        let a = |n: usize| "a".repeat(n);
+        // (a prefix whose pattern has 50 bytes, that pattern, a prefix whose
+        // pattern has 51, the first text above all that start with it)
+        let edges = [
+            (a(49), a(49) + "*", a(50), a(49) + "b"),
+            // `é` is one character of two bytes.
+            (a(47) + "é", a(47) + "é*", a(48) + "é", a(48) + "ê"),
+            // An escaped `*` is three bytes.
+            (a(46) + "*", a(46) + "[*]*", a(47) + "*", a(47) + "+"),
+        ];
+        for (short, pattern, long, above) in edges {
+            assert_eq!(pattern.len(), 50, "{pattern}");
+            let (sql, values) = render_starts_with(serde_json::json!(short), Backend::Sqlite);
+            assert_eq!(sql, r#"DELETE FROM "t" WHERE "key" GLOB ?"#, "{short}");
+            assert_eq!(values, [sea_query::Value::from(pattern)]);
+
+            let (sql, values) = render_starts_with(serde_json::json!(long), Backend::Sqlite);
+            assert_eq!(
+                sql,
+                r#"DELETE FROM "t" WHERE "key" >= ? COLLATE BINARY AND "key" < ? COLLATE BINARY AND substr("key", 1, length(?)) = ? COLLATE BINARY"#
+            );
+            assert_eq!(
+                values,
+                [long.clone(), above, long.clone(), long].map(sea_query::Value::from)
+            );
+        }
+
+        // No upper end: no text is above the first prefix, and SQLite could
+        // read the end of the second one's range as a number.
+        for long in ["\u{10FFFF}".repeat(13), "1".repeat(50)] {
+            let (sql, values) = render_starts_with(serde_json::json!(long), Backend::Sqlite);
+            assert_eq!(
+                sql,
+                r#"DELETE FROM "t" WHERE "key" >= ? COLLATE BINARY AND substr("key", 1, length(?)) = ? COLLATE BINARY"#
+            );
+            assert_eq!(
+                values,
+                [long.clone(), long.clone(), long].map(sea_query::Value::from)
+            );
+        }
     }
 
     #[test]
@@ -1229,74 +1391,150 @@ mod tests {
         }
     }
 
-    /// `stmt`'s parameters, all of them texts, as SQLite binds them.
-    fn text_params(stmt: &crate::Statement) -> Vec<String> {
+    /// `stmt`'s parameters, texts and integers, as SQLite binds them.
+    fn sqlite_params(stmt: &crate::Statement) -> Vec<rusqlite::types::Value> {
         stmt.values
             .iter()
-            .map(|v| match v {
-                sea_query::Value::String(Some(s)) => s.clone(),
-                other => panic!("only string bindings expected: {other:?}"),
+            .map(|v| match sea_value_to_json(v.clone()) {
+                serde_json::Value::String(s) => s.into(),
+                serde_json::Value::Number(n) => n.as_i64().expect("an integer").into(),
+                other => panic!("only texts and integers expected: {other:?}"),
             })
             .collect()
     }
 
-    /// Prefixes run on a real SQLite engine: every character is literal, case
-    /// is significant whatever the column's collation, and the upper end of
-    /// the range cuts off nothing that starts with the prefix.
+    /// The text at `index` of each row that `sql` answers.
+    fn texts_at(
+        index: usize,
+        conn: &rusqlite::Connection,
+        sql: &str,
+        params: Vec<rusqlite::types::Value>,
+    ) -> Vec<String> {
+        conn.prepare(sql)
+            .unwrap()
+            .query_map(rusqlite::params_from_iter(params), |row| row.get(index))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    /// The `id`s of the rows of `t` whose `key` starts with `prefix`, in
+    /// order.
+    fn ids_with_prefix(conn: &rusqlite::Connection, prefix: &str) -> Vec<String> {
+        let opts = ListOptions {
+            filters: vec![Filter {
+                field: "key".into(),
+                operator: FilterOp::StartsWith,
+                value: serde_json::json!(prefix),
+            }],
+            ..sorted(&[("id", false)], None, 0)
+        };
+        let stmt = build_select("t", &opts, &["id"], Backend::Sqlite).expect("renders");
+        texts_at(0, conn, &stmt.sql, sqlite_params(&stmt))
+    }
+
+    /// Prefixes run on a real SQLite engine, in both forms: as they are, and
+    /// behind a head of 60 bytes. Every character is literal, case is
+    /// significant whatever the column's collation, and the index range cuts
+    /// off nothing that starts with the prefix.
     #[test]
     fn starts_with_on_sqlite_finds_exactly_the_texts_with_the_prefix() {
-        // (column type, prefix, the texts in the column, the ones found)
+        // (column type, prefix, texts that start with it, others)
         let cases: [(&str, &str, &[&str], &[&str]); 7] = [
-            ("TEXT", "a*", &["a*", "a*b", "ab", "a+b"], &["a*", "a*b"]),
-            ("TEXT", "[ab]", &["[ab]/x", "[ab", "a", "b]"], &["[ab]/x"]),
-            ("TEXT", "a_", &["a_", "a_b", "axb", "a`"], &["a_", "a_b"]),
+            ("TEXT", "a*", &["a*", "a*b"], &["ab", "a+b"]),
+            ("TEXT", "[ab]", &["[ab]/x"], &["[ab", "a", "b]"]),
+            ("TEXT", "a_", &["a_", "a_b"], &["axb", "a`"]),
             (
                 "TEXT",
                 "a\u{10FFFF}",
-                &["a\u{10FFFF}", "a\u{10FFFF}\u{10FFFF}z", "a\u{10FFFE}z", "b"],
                 &["a\u{10FFFF}", "a\u{10FFFF}\u{10FFFF}z"],
+                &["a\u{10FFFE}z", "b"],
             ),
-            (
-                "TEXT",
-                "\u{10FFFF}",
-                &["\u{10FFFF}a", "\u{10FFFE}", "z"],
-                &["\u{10FFFF}a"],
-            ),
+            ("TEXT", "\u{10FFFF}", &["\u{10FFFF}a"], &["\u{10FFFE}", "z"]),
             (
                 "TEXT",
                 "x\u{D7FF}",
-                &["x\u{D7FF}1", "x\u{D7FE}1", "x\u{E000}"],
                 &["x\u{D7FF}1"],
+                &["x\u{D7FE}1", "x\u{E000}"],
             ),
-            ("TEXT COLLATE NOCASE", "aZ", &["aZ1", "az1"], &["aZ1"]),
+            ("TEXT COLLATE NOCASE", "aZ", &["aZ1"], &["az1", "AZ1"]),
         ];
-        for (column_type, prefix, texts, found) in cases {
-            let conn = rusqlite::Connection::open_in_memory().unwrap();
-            conn.execute_batch(&format!("CREATE TABLE t (key {column_type})"))
+        for head in ["", &"photos/19/".repeat(6)] {
+            for (column_type, prefix, found, others) in cases {
+                let conn = rusqlite::Connection::open_in_memory().unwrap();
+                conn.execute_batch(&format!(
+                    "CREATE TABLE t (id TEXT, key {column_type}); CREATE INDEX t_key ON t (key);"
+                ))
                 .unwrap();
-            for text in texts {
-                conn.execute("INSERT INTO t (key) VALUES (?1)", [text])
+                for text in found.iter().chain(others) {
+                    conn.execute(
+                        "INSERT INTO t (id, key) VALUES (?1, ?2)",
+                        [*text, &format!("{head}{text}")],
+                    )
                     .unwrap();
+                }
+                assert_eq!(
+                    ids_with_prefix(&conn, &format!("{head}{prefix}")),
+                    found,
+                    "{prefix:?} on {column_type} behind {head:?}"
+                );
             }
-            let opts = ListOptions {
-                filters: vec![Filter {
-                    field: "key".into(),
-                    operator: FilterOp::StartsWith,
-                    value: serde_json::json!(prefix),
-                }],
-                ..sorted(&[("key", false)], None, 0)
-            };
-            let stmt = build_select("t", &opts, &[], Backend::Sqlite).expect("renders");
-            let keys: Vec<String> = conn
-                .prepare(&stmt.sql)
-                .unwrap()
-                .query_map(rusqlite::params_from_iter(text_params(&stmt)), |row| {
-                    row.get(0)
-                })
-                .unwrap()
-                .collect::<rusqlite::Result<_>>()
+        }
+    }
+
+    /// The range a long prefix becomes finds what the prefix's pattern finds,
+    /// on a column of every type affinity: also where SQLite reads an end of
+    /// the range as a number.
+    #[test]
+    fn a_long_prefix_on_sqlite_finds_what_its_pattern_finds() {
+        let digits = "1234567890".repeat(6);
+        let mut prefixes = vec![
+            "photos/2026/".repeat(5),
+            digits.clone(),
+            "9".repeat(60),
+            // `0` follows `/`.
+            format!("{digits}/"),
+            // Every other character a number is written with.
+            format!(" -1.{digits}e+1"),
+            format!("+1.{digits}E-1"),
+        ];
+        // The characters right below each one SQLite skips after a number:
+        // `\t`, `\n`, `\x0b`, `\x0c`, `\r` and the space.
+        for below in ['\u{8}', '\t', '\n', '\u{b}', '\u{c}', '\u{1f}'] {
+            prefixes.push(format!("{digits}{below}"));
+        }
+        for column_type in ["TEXT", "DATETIME", "INTEGER", "REAL", "BLOB", ""] {
+            let conn = rusqlite::Connection::open_in_memory().unwrap();
+            conn.execute_batch(&format!("CREATE TABLE t (id TEXT, key {column_type})"))
                 .unwrap();
-            assert_eq!(keys, found, "{prefix:?} on {column_type}");
+            let insert = |id: String, key: &str| {
+                conn.execute("INSERT INTO t (id, key) VALUES (?1, ?2)", [&id, key])
+                    .unwrap();
+            };
+            for (i, prefix) in prefixes.iter().enumerate() {
+                insert(format!("{i} alone"), prefix);
+                insert(format!("{i} and x"), &format!("{prefix}x"));
+                insert(format!("{i} and /"), &format!("{prefix}/"));
+                let above = prefix_upper_bound(prefix).expect("a text is above");
+                insert(format!("{i} above"), &format!("{above}x"));
+                insert(format!("{i} below"), &prefix[..prefix.len() - 1]);
+            }
+            for other in ["", "!", "2026-01-01T00:00:00Z", "zzz"] {
+                insert(other.to_string(), other);
+            }
+            for (i, prefix) in prefixes.iter().enumerate() {
+                let found = ids_with_prefix(&conn, prefix);
+                let of_pattern = texts_at(
+                    0,
+                    &conn,
+                    "SELECT id FROM t WHERE key GLOB ?1 ORDER BY id",
+                    vec![format!("{}*", escape_glob(prefix)).into()],
+                );
+                assert_eq!(found, of_pattern, "{prefix:?} on {column_type:?}");
+                for wanted in [format!("{i} and x"), format!("{i} and /")] {
+                    assert!(found.contains(&wanted), "{prefix:?} on {column_type:?}");
+                }
+            }
         }
     }
 
@@ -1311,70 +1549,118 @@ mod tests {
         }
     }
 
-    /// The plan SQLite makes for listing `filters` from a table `t` keyed by
-    /// `id`, with an index on `(bucket, key)`.
-    fn sqlite_plan(filters: Vec<Filter>) -> Vec<String> {
+    /// The plan SQLite makes for listing `opts` from the table `t` that
+    /// `schema` creates.
+    fn sqlite_plan(schema: &str, opts: &ListOptions) -> Vec<String> {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE t (id TEXT PRIMARY KEY, bucket TEXT, key TEXT);
-             CREATE INDEX t_bucket_key ON t (bucket, key);",
-        )
-        .unwrap();
-        let opts = ListOptions {
-            filters,
-            ..Default::default()
-        };
-        let stmt = build_select("t", &opts, &["id"], Backend::Sqlite).expect("renders");
-        let plan = conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {}", stmt.sql))
-            .unwrap()
-            .query_map(rusqlite::params_from_iter(text_params(&stmt)), |row| {
-                row.get::<_, String>(3)
-            })
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        plan
+        conn.execute_batch(schema).unwrap();
+        let stmt = build_select("t", opts, &[], Backend::Sqlite).expect("renders");
+        let explain = format!("EXPLAIN QUERY PLAN {}", stmt.sql);
+        texts_at(3, &conn, &explain, sqlite_params(&stmt))
     }
 
     #[test]
     fn starts_with_on_sqlite_is_served_by_an_index_range() {
-        // The point of the two bounds over `substr(key, 1, n) = ?` alone:
-        // SQLite walks only the part of an index with the default BINARY
-        // collation that lies between them.
-        let plan = sqlite_plan(vec![
-            Filter {
-                field: "bucket".into(),
-                operator: FilterOp::Equal,
-                value: serde_json::json!("b1"),
-            },
-            Filter {
-                field: "key".into(),
-                operator: FilterOp::StartsWith,
-                value: serde_json::json!("photos/2026"),
-            },
-        ]);
-        assert!(
-            plan.iter().any(
-                |step| step.contains("USING INDEX t_bucket_key (bucket=? AND key>? AND key<?)")
-            ),
-            "the prefix must be an index range: {plan:?}"
+        // The point of both forms over `substr(key, 1, n) = ?` alone:
+        // SQLite's LIKE/GLOB optimisation turns the bound pattern's literal
+        // head into a range on an index with the default BINARY collation
+        // (the same plan a literal pattern gets), and the written-out range
+        // is one.
+        for prefix in ["photos/2026", &"photos/2026/".repeat(5)] {
+            let plan = sqlite_plan(
+                "CREATE TABLE t (id TEXT PRIMARY KEY, bucket TEXT, key TEXT);
+                 CREATE INDEX t_bucket_key ON t (bucket, key);",
+                &ListOptions {
+                    filters: vec![
+                        Filter {
+                            field: "bucket".into(),
+                            operator: FilterOp::Equal,
+                            value: serde_json::json!("b1"),
+                        },
+                        Filter {
+                            field: "key".into(),
+                            operator: FilterOp::StartsWith,
+                            value: serde_json::json!(prefix),
+                        },
+                    ],
+                    ..Default::default()
+                },
+            );
+            assert!(
+                plan.iter()
+                    .any(|step| step
+                        .contains("USING INDEX t_bucket_key (bucket=? AND key>? AND key<?)")),
+                "the prefix {prefix:?} must be an index range: {plan:?}"
+            );
+        }
+    }
+
+    /// 2,000 rows of 20 statuses, with an index that serves a page of one
+    /// status, and the statistics `ANALYZE` makes of them.
+    const ANALYZED_STATUSES: &str = "
+        CREATE TABLE t (id TEXT PRIMARY KEY, status TEXT, created_at TEXT, note TEXT);
+        CREATE INDEX t_status ON t (status, created_at, id);
+        WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 1999)
+        INSERT INTO t SELECT 'id-' || i, 's' || (i % 20), 'day-' || i, 'n' FROM n;
+        ANALYZE;";
+
+    /// The rows of [`ANALYZED_STATUSES`] whose status is one of `list`.
+    fn of_status(list: &[&str]) -> ListOptions {
+        ListOptions {
+            filters: vec![Filter {
+                field: "status".into(),
+                operator: FilterOp::In,
+                value: serde_json::json!(list),
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_list_of_one_on_sqlite_takes_its_order_from_the_index() {
+        let page = ListOptions {
+            sort: sorted(&[("created_at", true), ("id", true)], None, 0).sort,
+            limit: Some(50),
+            ..of_status(&["s3"])
+        };
+        assert_eq!(
+            sqlite_plan(ANALYZED_STATUSES, &page),
+            ["SEARCH t USING INDEX t_status (status=?)"],
+            "a page of one status is read in the order of the index, not sorted"
         );
     }
 
     #[test]
-    fn in_on_sqlite_looks_each_value_up_in_an_index() {
+    fn a_short_list_on_sqlite_is_an_index_search_after_analyze() {
+        assert_eq!(
+            sqlite_plan(ANALYZED_STATUSES, &of_status(&["s3", "s7"])),
+            ["SEARCH t USING INDEX t_status (status=?)"],
+            "two of 20 statuses are a tenth of the table"
+        );
+    }
+
+    #[test]
+    fn a_long_list_on_sqlite_is_an_index_search() {
         // The list is a subquery, read once; each value it gives is then one
         // search of the index, not a comparison against every row.
-        let plan = sqlite_plan(vec![Filter {
-            field: "id".into(),
-            operator: FilterOp::In,
-            value: serde_json::json!(["a", "b"]),
-        }]);
+        let ids: Vec<String> = (0..200).map(|i| format!("id-{i}")).collect();
+        let by_id = ListOptions {
+            filters: vec![Filter {
+                field: "id".into(),
+                operator: FilterOp::In,
+                value: serde_json::json!(ids),
+            }],
+            ..Default::default()
+        };
+        let plan = sqlite_plan(ANALYZED_STATUSES, &by_id);
         assert!(
             plan.iter()
                 .any(|step| step.contains("SEARCH t USING INDEX") && step.contains("(id=?)")),
             "each value must be an index search: {plan:?}"
+        );
+        assert!(
+            plan.iter().any(|step| step.contains("json_each")),
+            "200 values are one JSON text: {plan:?}"
         );
     }
 
