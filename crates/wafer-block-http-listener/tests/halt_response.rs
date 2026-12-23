@@ -34,8 +34,45 @@ async fn halt_propagates_to_http_listener_as_204_with_headers() {
             .unwrap(),
         "https://example.com",
     );
+    assert_eq!(response.headers().get("content-type"), None);
     let body_bytes = response.into_body().collect().await.unwrap().to_bytes();
     assert!(body_bytes.is_empty(), "204 body should be empty");
+}
+
+/// A 205 and a 304 that come with a body go out without it and without a
+/// `Content-Type`. Their other headers stay.
+#[tokio::test]
+async fn a_205_and_a_304_go_out_without_the_body_they_came_with() {
+    for status in ["205", "304"] {
+        let stream = OutputStream::halt(
+            b"dropped".to_vec(),
+            vec![
+                MetaEntry {
+                    key: "resp.status".into(),
+                    value: status.into(),
+                },
+                MetaEntry {
+                    key: "resp.content_type".into(),
+                    value: "text/plain".into(),
+                },
+                MetaEntry {
+                    key: "resp.header.ETag".into(),
+                    value: "\"v1\"".into(),
+                },
+            ],
+        );
+
+        let response = wafer_output_to_response(stream).await;
+
+        assert_eq!(response.status().as_str(), status);
+        assert_eq!(response.headers().get("content-type"), None);
+        assert_eq!(
+            response.headers().get("etag").expect("ETag present"),
+            "\"v1\"",
+        );
+        let body_bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(body_bytes.is_empty(), "{status} body should be empty");
+    }
 }
 
 #[tokio::test]

@@ -191,6 +191,13 @@ mod bindings {
         /// read nothing from it. Request state (headers, cookies, caller
         /// identity, client IP, query) never crosses this boundary, even when
         /// the block built its terminal from the request message.
+        ///
+        /// A response with status 204, 205 or 304 has no body. A `respond` or
+        /// `halt` with one of them carries an empty body and no
+        /// `resp.content_type`. Send an `error` with one of them the same
+        /// way: no body, no `Content-Type`. Where the platform tells an empty
+        /// body from none, pass none: Fetch's `Response` takes `null` with
+        /// these statuses and refuses `''`.
         #[napi]
         pub async fn run(&self, flow_id: String, message_json: String) -> Result<String> {
             let msg: Message = serde_json::from_str(&message_json)

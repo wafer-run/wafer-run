@@ -4,36 +4,6 @@
 
 ### Breaking changes
 
-- **A response is sent with a status from 200 to 599, and under 204, 205 or
-  304 without a body.** That is what the Fetch standard's `Response` takes,
-  the one a browser and a Cloudflare Worker answer with. It now holds for
-  every terminal, in the HTTP codec and in the embedder JSON.
-  - `wafer_block::http_codec` takes a `resp.status` in `200..=599` (it took
-    `100..=999`). Any other value is unsendable, as one that is not a number
-    already was: `classify_response_meta` refuses it, `resolve_status`
-    ignores it, the response is the `unsendable_response` 500, a flow step
-    that answers it fails with `Internal`, and the embedder JSON encodes an
-    `Internal` error.
-  - A `Complete`, `Halt` or `Error` with status 204, 205 or 304 is sent with
-    that status, its headers and its cookies, and without a body or a
-    `Content-Type`. A 304 carries its `ETag` and `Cache-Control`. The
-    embedder JSON's `respond` and `halt` do the same, with an empty `body`
-    or `body_base64`. Body bytes left out are logged at `warn`.
-  - `open_response` answers a stream declared under such a status at its
-    first chunk with bytes, without the body, and cancels the producer. A
-    stream that ends before one is answered by its terminal: an error stays
-    that error.
-  - In a flow, such a status stays until a later step has a body. That body
-    (a response, collected or streamed, or the array of an `each` step) is
-    sent with its own step's status or 200, no longer with the earlier one.
-    A later step that answers without a body and names no status leaves the
-    earlier one in place, as it leaves a 201 or a 404.
-  - Added: `http_codec::status_allows_body(status)`, `false` for 204, 205
-    and 304, for an adapter whose platform tells an empty body from none.
-  - Migrate: answer with a status from 200 to 599, and answer anything that
-    has a body under another status than 204, 205 or 304. A flow that has to
-    answer 204 whatever its steps' bodies hold answers it in its last step.
-
 - **Native SQLite's `query_raw` refuses SQL that is not exactly one
   statement** (rusqlite 0.32 -> 0.43, for RUSTSEC-2026-0459 in the bundled
   SQLite). A second statement after the first was run silently dropped
@@ -181,6 +151,41 @@
     a JSON array. A present but malformed value, or a role list naming no
     roles, fails Init with
     `InvalidArgument` where it fell back to the default.
+
+- **A response is sent with a status from 200 to 599, and under 204, 205 or
+  304 without a body.** That is what the Fetch standard's `Response` takes,
+  the one a browser and a Cloudflare Worker answer with. It now holds for
+  every terminal, in the HTTP codec and in the embedder JSON.
+  - `wafer_block::http_codec` takes a `resp.status` in `200..=599` (it took
+    `100..=999`). Any other value is unsendable, as one that is not a number
+    already was: `classify_response_meta` refuses it, `resolve_status`
+    ignores it, the response is the `unsendable_response` 500, a flow step
+    that answers it fails with `Internal`, and the embedder JSON encodes an
+    `Internal` error.
+  - A `Complete`, `Halt` or `Error` with status 204, 205 or 304 is sent with
+    that status, its headers and its cookies, and without a body or a
+    `Content-Type`. A 304 carries its `ETag` and `Cache-Control`. The
+    embedder JSON's `respond` and `halt` do the same, with an empty `body`
+    or `body_base64`. The length of a body left out is logged at `warn`.
+  - An embedder's host sends an `error` with such a status without a body
+    too, and where its platform tells an empty body from none, it passes
+    none: `wafer.h`, the Go SDK's `Result` and the Node addon's `run` say so.
+  - `open_response` answers a stream declared under such a status at its
+    first chunk with bytes, without the body, and cancels the producer. A
+    stream that ends before one is answered by its terminal: an error stays
+    that error. An empty first chunk no longer sends the head: the response
+    waits for the first byte or the end. A `resp.content_length` that is
+    malformed, or that the body does not keep, no longer makes it a 500.
+  - In a flow, such a status stays until a later step has a body. That body
+    (a response, collected or streamed, or the array of an `each` step) is
+    sent with its own step's status or 200, no longer with the earlier one.
+    A later step that answers without a body and names no status leaves the
+    earlier one in place, as it leaves a 201 or a 404.
+  - Added: `http_codec::status_allows_body(status)`, `false` for 204, 205
+    and 304, for an adapter whose platform tells an empty body from none.
+  - Migrate: answer with a status from 200 to 599, and answer anything that
+    has a body under another status than 204, 205 or 304. A flow that has to
+    answer 204 whatever its steps' bodies hold answers it in its last step.
 
 - **A declaration is never copied to be described: `registered_blocks()`
   lends the runtime's `Arc`s, and the discovery generators take them.**

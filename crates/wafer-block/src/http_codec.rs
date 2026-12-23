@@ -755,41 +755,14 @@ pub struct HttpResponseParts {
     pub body: Vec<u8>,
 }
 
-/// The parts of a response a block sent with `status`, `headers` and `body`.
-/// Under a status that allows no body ([`status_allows_body`]) the
-/// `Content-Type` and the body are left out, the body's bytes logged at
-/// `warn`; every other header and cookie is kept.
-fn response_parts(
-    status: u16,
-    mut headers: Vec<(String, String)>,
-    mut body: Vec<u8>,
-) -> HttpResponseParts {
-    if !status_allows_body(status) {
-        headers.retain(|(name, _)| name != "Content-Type");
-        if !body.is_empty() {
-            tracing::warn!(
-                status,
-                bytes = body.len(),
-                "HTTP boundary: the status allows no body; the response's was dropped"
-            );
-            body = Vec::new();
-        }
-    }
-    HttpResponseParts {
-        status,
-        headers,
-        body,
-    }
-}
-
 /// Map a successful (or halted) [`BufferedResponse`] to response parts:
 /// status from [`resolve_status`] (default `200`), headers from
 /// [`response_meta_parts`] (one per case-insensitive name, the later part
 /// winning; every `Set-Cookie`), defaulting `Content-Type` to
 /// [`DEFAULT_RESPONSE_CONTENT_TYPE`] when meta carries none. A status that
-/// allows no body ([`status_allows_body`]) is sent without the body and
-/// without a `Content-Type`. Meta holding an unsendable entry yields
-/// [`unsendable_response`] instead.
+/// allows no body ([`status_allows_body`]) is sent without the body, whose
+/// length is logged at `warn`, and without a `Content-Type`. Meta holding an
+/// unsendable entry yields [`unsendable_response`] instead.
 ///
 /// This is the **single** Ok/Halt code path: at the HTTP boundary a `Halt`
 /// terminal serves its body+meta exactly like `Complete` (the halt signal
@@ -800,13 +773,32 @@ pub fn buffered_to_http_response(buf: BufferedResponse) -> HttpResponseParts {
         Err(invalid) => return unsendable_response(&buf.meta, &invalid),
     };
     let status = resolve_status(&buf.meta, 200);
+    if !status_allows_body(status) {
+        if !buf.body.is_empty() {
+            tracing::warn!(
+                status,
+                bytes = buf.body.len(),
+                "HTTP boundary: the status allows no body; the response's was dropped"
+            );
+        }
+        headers.retain(|(name, _)| name != "Content-Type");
+        return HttpResponseParts {
+            status,
+            headers,
+            body: Vec::new(),
+        };
+    }
     if !headers.iter().any(|(name, _)| name == "Content-Type") {
         headers.push((
             "Content-Type".to_string(),
             DEFAULT_RESPONSE_CONTENT_TYPE.to_string(),
         ));
     }
-    response_parts(status, headers, buf.body)
+    HttpResponseParts {
+        status,
+        headers,
+        body: buf.body,
+    }
 }
 
 /// Map a [`WaferError`] terminal to [`HttpResponseParts`].
@@ -828,6 +820,13 @@ pub fn error_to_http_response(err: &WaferError) -> HttpResponseParts {
         Err(invalid) => return unsendable_response(&err.meta, &invalid),
     };
     let status = resolve_error_status(err);
+    if !status_allows_body(status) {
+        return HttpResponseParts {
+            status,
+            headers,
+            body: Vec::new(),
+        };
+    }
     headers.push((
         "Content-Type".to_string(),
         DEFAULT_RESPONSE_CONTENT_TYPE.to_string(),
@@ -839,7 +838,11 @@ pub fn error_to_http_response(err: &WaferError) -> HttpResponseParts {
     if let Some(detail) = err.detail_code() {
         body["code"] = serde_json::Value::String(detail.to_string());
     }
-    response_parts(status, headers, body.to_string().into_bytes())
+    HttpResponseParts {
+        status,
+        headers,
+        body: body.to_string().into_bytes(),
+    }
 }
 
 /// Collect a WAFER [`OutputStream`] and map its terminal event to a
@@ -2745,17 +2748,26 @@ mod tests {
 
     /// A stream declared under a status without a body is answered at its
     /// first byte, without the body its producer started, and the producer
-    /// is cancelled.
+    /// is cancelled. A content length it declares is not read: one that is
+    /// malformed, or that the body does not keep, changes nothing.
     #[tokio::test]
     async fn a_status_without_a_body_is_never_streamed() {
-        for chunks in [
-            vec![b"data: one\n\n".to_vec()],
-            vec![Vec::new(), Vec::new(), b"data: one\n\n".to_vec()],
+        let first = || b"data: one\n\n".to_vec();
+        for (declared, chunks) in [
+            (None, vec![first()]),
+            (None, vec![Vec::new(), Vec::new(), first()]),
+            (Some("eleven"), vec![first()]),
+            (Some("3"), vec![first()]),
         ] {
             let (stream, sink, cancel) = OutputStream::new_streaming();
             sink.send_meta(entry(META_RESP_STATUS, "204"))
                 .await
                 .unwrap();
+            if let Some(length) = declared {
+                sink.send_meta(entry(META_RESP_CONTENT_LENGTH, length))
+                    .await
+                    .unwrap();
+            }
             sink.send_meta(sse_meta()).await.unwrap();
             sink.send_meta(entry("resp.header.X-Frame-Options", "DENY"))
                 .await

@@ -174,6 +174,11 @@
 //!   short-circuit error does (an error whose own meta cannot be sent
 //!   becomes `Internal`); and a `Halt`, `Drop` or `Continue` — which cannot
 //!   follow a body — becomes such an `Internal` error;
+//! - the first chunk may be an empty one: the head is final there too,
+//!   whatever its status. So when a step streams a 304, an empty chunk and
+//!   then a `Complete` with an `ETag`, the `ETag` is not sent. Outside a flow
+//!   it is: `wafer_block::http_codec::open_response` reads on to the first
+//!   byte, or the end, under a status that allows no body;
 //! - the `block_end` span of the step and the `flow_end` hook of every flow
 //!   of the chain fire when the head is known — the leading meta and first
 //!   chunk read — not when the body ends. The flow's timeout is checked
