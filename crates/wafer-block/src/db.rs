@@ -224,7 +224,9 @@ pub enum FilterOp {
     /// that is not a 64-bit integer: each element is then one of the 100
     /// values D1 binds to a statement. Any other array is a single value
     /// there, its JSON text. D1 counts each of its elements as one row read,
-    /// and takes a text of at most 2,000,000 bytes.
+    /// and takes a text of at most 2,000,000 bytes. An integer above 2^53 in
+    /// such an array also finds a floating-point `field` that it equals only
+    /// after rounding.
     In,
     /// `field IS NULL` (ignores `value`).
     IsNull,

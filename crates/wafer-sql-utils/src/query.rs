@@ -38,7 +38,10 @@ pub(crate) fn predicate_on(left: Expr, filter: &Filter, backend: Backend) -> Exp
             // The unary `+` must stay: `value` itself is a column, and
             // comparing a TEXT `col` with it converts neither side, so a
             // number in the list would find no text. `+value` is an
-            // expression, and takes `col`'s affinity as a bound value does.
+            // expression, and takes `col`'s affinity. So do the values of a
+            // bound list, except on a REAL `col`: they take NUMERIC, which
+            // keeps an integer above 2^53 exact, while `+value` takes REAL,
+            // which rounds it.
             (serde_json::Value::Array(list), Backend::Sqlite) if binds_as_json(list) => {
                 Expr::cust_with_exprs(
                     "? IN (SELECT +value FROM json_each(?))",
@@ -224,11 +227,16 @@ const D1_PATTERN_BYTES: usize = 50;
 /// AND substr(col, 1, length(?)) = ? COLLATE BINARY
 /// ```
 ///
-/// Its ends are `prefix` and the [`prefix_upper_bound`]; the upper one is left
-/// out when there is none, and when it [`could_be_a_number`]. `COLLATE BINARY`
-/// keeps case significant on a column declared `NOCASE`. `substr` is the exact
-/// check: with one end, or where SQLite reads `prefix` as a number, the range
-/// also holds texts that do not start with `prefix`.
+/// Its ends are `prefix` and the [`prefix_upper_bound`] with `U+0001` behind
+/// it, or `prefix` alone when no text is above. `COLLATE BINARY` keeps case
+/// significant on a column declared `NOCASE`. `substr` is the exact check: the
+/// range also holds the upper bound itself, and more where it has one end or
+/// where SQLite reads `prefix` as a number.
+///
+/// `U+0001` is there because no number holds it. SQLite compares a column of
+/// numeric affinity (a date, an integer or a real one) with a text that looks
+/// like a number as with the number, and orders every text above every number:
+/// an upper end it could read as one would cut off all the texts.
 fn starts_with_on_sqlite(col: Expr, prefix: &str) -> Expr {
     let pattern = format!("{}*", escape_glob(prefix));
     if pattern.len() <= D1_PATTERN_BYTES {
@@ -236,26 +244,14 @@ fn starts_with_on_sqlite(col: Expr, prefix: &str) -> Expr {
     }
     let mut sql = String::from("? >= ? COLLATE BINARY");
     let mut operands = vec![col.clone(), Expr::val(prefix)];
-    if let Some(above) = prefix_upper_bound(prefix).filter(|above| !could_be_a_number(above)) {
+    if let Some(mut above) = prefix_upper_bound(prefix) {
+        above.push('\u{1}');
         sql.push_str(" AND ? < ? COLLATE BINARY");
         operands.extend([col.clone(), Expr::val(above)]);
     }
     sql.push_str(" AND substr(?, 1, length(?)) = ? COLLATE BINARY");
     operands.extend([col, Expr::val(prefix), Expr::val(prefix)]);
     Expr::cust_with_exprs(sql, operands)
-}
-
-/// Whether SQLite could read `text` as a number: it holds only characters a
-/// number is written with, or white space SQLite skips around one (the space
-/// and `\t`, `\n`, `\x0b`, `\x0c`, `\r`; `char::is_ascii_whitespace` lacks
-/// `\x0b`).
-///
-/// SQLite compares a column of numeric affinity (a date, an integer or a real
-/// one) with such a text as with the number, and orders every text above every
-/// number. As the upper end of a range it would cut off all the texts.
-fn could_be_a_number(text: &str) -> bool {
-    text.chars()
-        .all(|c| matches!(c, '0'..='9' | '+' | '-' | '.' | 'e' | 'E' | ' ' | '\t'..='\r'))
 }
 
 /// The smallest text above every text that starts with `prefix`, in the
@@ -1342,6 +1338,13 @@ mod tests {
             (a(47) + "é", a(47) + "é*", a(48) + "é", a(48) + "ê"),
             // An escaped `*` is three bytes.
             (a(46) + "*", a(46) + "[*]*", a(47) + "*", a(47) + "+"),
+            // Digits only: both ends of the range look like numbers.
+            (
+                "1".repeat(49),
+                "1".repeat(49) + "*",
+                "1".repeat(50),
+                "1".repeat(49) + "2",
+            ),
         ];
         for (short, pattern, long, above) in edges {
             assert_eq!(pattern.len(), 50, "{pattern}");
@@ -1356,23 +1359,21 @@ mod tests {
             );
             assert_eq!(
                 values,
-                [long.clone(), above, long.clone(), long].map(sea_query::Value::from)
+                [long.clone(), above + "\u{1}", long.clone(), long].map(sea_query::Value::from)
             );
         }
 
-        // No upper end: no text is above the first prefix, and SQLite could
-        // read the end of the second one's range as a number.
-        for long in ["\u{10FFFF}".repeat(13), "1".repeat(50)] {
-            let (sql, values) = render_starts_with(serde_json::json!(long), Backend::Sqlite);
-            assert_eq!(
-                sql,
-                r#"DELETE FROM "t" WHERE "key" >= ? COLLATE BINARY AND substr("key", 1, length(?)) = ? COLLATE BINARY"#
-            );
-            assert_eq!(
-                values,
-                [long.clone(), long.clone(), long].map(sea_query::Value::from)
-            );
-        }
+        // No text is above this one, so its range has no upper end.
+        let long = "\u{10FFFF}".repeat(13);
+        let (sql, values) = render_starts_with(serde_json::json!(long), Backend::Sqlite);
+        assert_eq!(
+            sql,
+            r#"DELETE FROM "t" WHERE "key" >= ? COLLATE BINARY AND substr("key", 1, length(?)) = ? COLLATE BINARY"#
+        );
+        assert_eq!(
+            values,
+            [long.clone(), long.clone(), long].map(sea_query::Value::from)
+        );
     }
 
     #[test]
@@ -1483,8 +1484,8 @@ mod tests {
     }
 
     /// The range a long prefix becomes finds what the prefix's pattern finds,
-    /// on a column of every type affinity: also where SQLite reads an end of
-    /// the range as a number.
+    /// on a column of every type affinity: also where an end of the range
+    /// looks like a number.
     #[test]
     fn a_long_prefix_on_sqlite_finds_what_its_pattern_finds() {
         let digits = "1234567890".repeat(6);
@@ -1516,7 +1517,8 @@ mod tests {
                 insert(format!("{i} and x"), &format!("{prefix}x"));
                 insert(format!("{i} and /"), &format!("{prefix}/"));
                 let above = prefix_upper_bound(prefix).expect("a text is above");
-                insert(format!("{i} above"), &format!("{above}x"));
+                insert(format!("{i} above"), &above);
+                insert(format!("{i} above and x"), &format!("{above}x"));
                 insert(format!("{i} below"), &prefix[..prefix.len() - 1]);
             }
             for other in ["", "!", "2026-01-01T00:00:00Z", "zzz"] {
@@ -1566,7 +1568,11 @@ mod tests {
         // head into a range on an index with the default BINARY collation
         // (the same plan a literal pattern gets), and the written-out range
         // is one.
-        for prefix in ["photos/2026", &"photos/2026/".repeat(5)] {
+        for prefix in [
+            "photos/2026",
+            &"photos/2026/".repeat(5),
+            &"1234567890".repeat(6),
+        ] {
             let plan = sqlite_plan(
                 "CREATE TABLE t (id TEXT PRIMARY KEY, bucket TEXT, key TEXT);
                  CREATE INDEX t_bucket_key ON t (bucket, key);",

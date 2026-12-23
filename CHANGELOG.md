@@ -13,8 +13,12 @@
     json_each(?))`, the list bound as its JSON text. D1 counts each element
     as one row read, and takes a list of at most 2,000,000 bytes. A list
     that holds a number which is not a 64-bit integer stays one bound value
-    per element, whatever its length.
-  - `ContainsIgnoreCase`: `instr(lower(col), lower(?)) > 0`.
+    per element, whatever its length. In a list bound as JSON text an integer
+    above 2^53 also finds a floating-point value that it equals only after
+    rounding.
+  - `ContainsIgnoreCase`: `instr(lower(col), lower(?)) > 0`. A search text
+    that holds a NUL is searched for literally; before, reading stopped at
+    the NUL.
   - `StartsWith` with a `GLOB` pattern of more than 50 bytes: `col >= ?
     COLLATE BINARY AND col < ? COLLATE BINARY AND substr(col, 1, length(?))
     = ? COLLATE BINARY`, the range of the texts that begin with the prefix.
