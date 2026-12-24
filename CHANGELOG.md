@@ -2587,6 +2587,14 @@
 
 ### Added
 
+- `interfaces::database::conformance::run_conformance_with` and
+  `DeclaredDifferences`: the shared database suite for a backend that differs
+  because of what it is reached through. Two do. Cloudflare D1 binds every
+  number as floating point, and its `batch()` names no failed statement. sql.js
+  binds a number as floating point when it does not fit 32 bits. The suite
+  asserts what is declared, so a declaration that is no longer true fails.
+  `run_conformance` declares nothing. New in the suite: a whole number written
+  to a text column reads back as its digits.
 - `wafer_block_sqlite::service::StatementLimits`: the most one statement may
   ask of SQLite, in bound values, bytes of a `LIKE`/`GLOB` pattern, bytes of
   one value and bytes of the statement. `StatementLimits::D1` holds

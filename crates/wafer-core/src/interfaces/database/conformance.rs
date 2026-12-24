@@ -29,9 +29,19 @@
 //! //   let svc = SQLiteDatabaseService::open_in_memory().unwrap();
 //! //   wafer_core::interfaces::database::conformance::run_conformance(&svc).await;
 //! //
-//! // impresspress D1 / browser adapter (wasm32, wasm_bindgen_test):
-//! //   let svc = D1DatabaseService::new(env_binding);
-//! //   run_conformance(&svc).await;
+//! // impresspress's browser adapter (sql.js, wasm_bindgen_test):
+//! //   run_conformance_with(&svc, DeclaredDifferences {
+//! //       names_no_failed_statement: false,
+//! //       binds_as_floating_point: WholeNumbers::Beyond32Bits,
+//! //   })
+//! //   .await;
+//! //
+//! // impresspress's D1 adapter (in a Worker):
+//! //   run_conformance_with(&svc, DeclaredDifferences {
+//! //       names_no_failed_statement: true,
+//! //       binds_as_floating_point: WholeNumbers::All,
+//! //   })
+//! //   .await;
 //! # }
 //! ```
 //!
@@ -53,6 +63,17 @@
 //!   its values as inline literals (never bind placeholders), because the
 //!   placeholder dialect (`?` vs `$1`) differs by backend and the suite has no
 //!   backend handle. The literals are all suite-controlled constants.
+//!
+//! # Declared differences
+//!
+//! Two answers depend on what a backend is reached through, not on its
+//! adapter. The numbers of JavaScript are floating point: a Worker binds every
+//! number to a D1 statement as such, and sql.js each one that does not fit 32
+//! bits. And D1's `batch()` does not say which of its statements failed. The
+//! test of such a backend declares what it does ([`DeclaredDifferences`]) and
+//! calls [`run_conformance_with`]. Nothing is left out for it: the suite
+//! asserts that the backend does what is declared, so a declaration that is no
+//! longer true fails.
 //!
 //! # Backend divergences this suite surfaced (PostgreSQL)
 //!
@@ -262,13 +283,85 @@ async fn reset(svc: &dyn DatabaseService, table: &Table) {
 /// naming an undeclared column fails and adds nothing (see
 /// [`check_writes_never_add_a_column`]).
 pub async fn run_conformance(svc: &dyn DatabaseService) {
+    run_conformance_with(svc, DeclaredDifferences::default()).await;
+}
+
+/// What a backend does differently from the others because of what it is
+/// reached through. The test that runs the suite on it says so; by default a
+/// backend differs in nothing.
+///
+/// The suite asserts a declared difference as it asserts the common answer. It
+/// fails on a backend that does not do what is declared, and on one that does
+/// it undeclared.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeclaredDifferences {
+    /// A transaction that fails names no statement:
+    /// [`TransactionError::statement`] is `None` whichever one it was.
+    ///
+    /// Cloudflare D1: `batch()` gives one error for all of its statements.
+    pub names_no_failed_statement: bool,
+    /// The whole numbers that are bound as floating point. A number column
+    /// holds and finds the same number as on every other backend, up to the
+    /// 2^53 that floating point counts to. A text column does not: a `7` bound
+    /// so is stored in it as `7.0`, and finds the text `7.0` and not `7`,
+    /// except in a list that is bound as one value.
+    pub binds_as_floating_point: WholeNumbers,
+}
+
+/// Which whole numbers, for [`DeclaredDifferences::binds_as_floating_point`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WholeNumbers {
+    /// Not one.
+    #[default]
+    None,
+    /// Each one that does not fit 32 bits.
+    ///
+    /// sql.js: it binds a JavaScript number as an integer when it is one of 32
+    /// bits, and any other as floating point.
+    Beyond32Bits,
+    /// Every one.
+    ///
+    /// Cloudflare D1: its binding passes each number on as the floating-point
+    /// one it is in JavaScript.
+    All,
+}
+
+impl WholeNumbers {
+    fn include(self, n: i64) -> bool {
+        match self {
+            Self::None => false,
+            Self::Beyond32Bits => i32::try_from(n).is_err(),
+            Self::All => true,
+        }
+    }
+}
+
+impl DeclaredDifferences {
+    /// What a failed transaction says about the statement at `index`, which is
+    /// the one that failed.
+    fn failed_statement(self, index: usize) -> Option<usize> {
+        (!self.names_no_failed_statement).then_some(index)
+    }
+
+    /// The text a text column holds for the whole number `n`.
+    fn text_of(self, n: i64) -> String {
+        if self.binds_as_floating_point.include(n) {
+            format!("{n}.0")
+        } else {
+            n.to_string()
+        }
+    }
+}
+
+/// [`run_conformance`] for a backend with `differences`.
+pub async fn run_conformance_with(svc: &dyn DatabaseService, differences: DeclaredDifferences) {
     check_schema_management(svc).await;
     check_create_get(svc).await;
     check_generated_ids(svc).await;
     check_count_and_sum(svc).await;
     check_contains_ignore_case(svc).await;
     check_starts_with(svc).await;
-    check_filters_of_any_size(svc).await;
+    check_filters_of_any_size(svc, differences).await;
     check_list(svc).await;
     check_list_tiebreak(svc).await;
     check_update_family(svc).await;
@@ -287,13 +380,13 @@ pub async fn run_conformance(svc: &dyn DatabaseService) {
     check_aggregate_paging(svc).await;
     check_aggregate_money(svc).await;
     check_raw_sql(svc).await;
-    check_raw_transaction(svc).await;
-    check_raw_transaction_through_the_host_op(svc).await;
+    check_raw_transaction(svc, differences).await;
+    check_raw_transaction_through_the_host_op(svc, differences).await;
     check_catalog_reads(svc).await;
     check_catalog_reads_through_the_host_ops(svc).await;
     check_rows_keep_their_column_order(svc).await;
     check_json_value_round_trip(svc).await;
-    check_typed_values_round_trip(svc).await;
+    check_typed_values_round_trip(svc, differences).await;
     check_names_are_verbatim_and_reads_never_reshape(svc).await;
     check_writes_never_add_a_column(svc).await;
     check_names_longer_than_postgres_keeps_are_refused(svc).await;
@@ -706,7 +799,14 @@ async fn check_json_value_round_trip(svc: &dyn DatabaseService) {
 /// a `DOUBLE PRECISION` column, a later execution of the same SQL carrying an
 /// integer had its bytes read as a float (`2` stored as `1e-323`). SQLite
 /// accepts both, so the checks pin that every backend does.
-async fn check_typed_values_round_trip(svc: &dyn DatabaseService) {
+///
+/// A whole number written to a text column is stored as its digits, unless the
+/// backend declares that it binds the number as floating point
+/// ([`DeclaredDifferences::binds_as_floating_point`]).
+async fn check_typed_values_round_trip(
+    svc: &dyn DatabaseService,
+    differences: DeclaredDifferences,
+) {
     let table = Table {
         name: "conf_typed".to_string(),
         columns: vec![
@@ -716,6 +816,7 @@ async fn check_typed_values_round_trip(svc: &dyn DatabaseService) {
             Column::new("flag", DataType::Bool).null(),
             Column::new("doc", DataType::Json).null(),
             Column::new("amount", DataType::Float).null(),
+            Column::new("label", DataType::Text).null(),
             Column::new("created_at", DataType::Text).null(),
             Column::new("updated_at", DataType::Text).null(),
         ],
@@ -807,6 +908,19 @@ async fn check_typed_values_round_trip(svc: &dyn DatabaseService) {
         updated.data.get("doc"),
         Some(&serde_json::json!({ "a": 1 }))
     );
+
+    // One number that fits 32 bits, and a time in milliseconds, which does not.
+    for n in [7, 1_766_000_000_000] {
+        let updated = svc
+            .update("conf_typed", "t1", row([("label", serde_json::json!(n))]))
+            .await
+            .expect("write a number to a text column");
+        assert_eq!(
+            updated.data.get("label"),
+            Some(&serde_json::json!(differences.text_of(n))),
+            "the text a text column holds for the number {n}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1413,8 +1527,11 @@ async fn check_starts_with(svc: &dyn DatabaseService) {
 /// Also what [`FilterOp::In`] makes of its elements on every backend, whatever
 /// the length of the list: a `NULL` one and a repeated one add nothing, a
 /// number finds the text that is its digits and no other, a date and a decimal
-/// find the rows that hold them, and an empty list finds no row.
-async fn check_filters_of_any_size(svc: &dyn DatabaseService) {
+/// find the rows that hold them, and an empty list finds no row. A backend that
+/// binds the number as floating point
+/// ([`DeclaredDifferences::binds_as_floating_point`]) finds another text for it
+/// when it is bound on its own.
+async fn check_filters_of_any_size(svc: &dyn DatabaseService, differences: DeclaredDifferences) {
     let table = Table {
         name: "conf_filter_size".to_string(),
         columns: vec![
@@ -1444,6 +1561,7 @@ async fn check_filters_of_any_size(svc: &dyn DatabaseService) {
         format!("{}.cat.png", &prefix[..59]),
         format!("{prefix}cat.png"),
         format!("{}0cat.png", &prefix[..59]),
+        "7.0".to_string(),
     ];
     let dates = [
         "2026-12-21T08:00:00Z",
@@ -1549,6 +1667,13 @@ async fn check_filters_of_any_size(svc: &dyn DatabaseService) {
     };
     for len in [4, 25, 26] {
         let labels = serde_json::json!([7, "x", null, "x"]);
+        // In a list bound as one value the database reads the number itself.
+        let bound_alone = len <= 25;
+        let found = if differences.binds_as_floating_point.include(7) && bound_alone {
+            [id(2), id(8)]
+        } else {
+            [id(0), id(2)]
+        };
         assert_eq!(
             matching(
                 "label",
@@ -1556,8 +1681,9 @@ async fn check_filters_of_any_size(svc: &dyn DatabaseService) {
                 padded(labels, len, |i| format!("none {i}"))
             )
             .await,
-            [id(0), id(2)],
-            "{len} elements: `7` finds \"7\" but not \"07\"; NULL and the second \"x\" add nothing"
+            found,
+            "{len} elements: `7` finds one of \"7\", \"07\" and \"7.0\" (id-000, id-001, id-008); \
+             NULL and the second \"x\" add nothing"
         );
         let days = serde_json::json!([dates[2], null, dates[0], dates[2]]);
         assert_eq!(
@@ -4070,12 +4196,10 @@ async fn drop_all(svc: &dyn DatabaseService, tables: &[&str]) {
 /// names the statement that failed, classified as every other op classifies
 /// it, with the backend's own message.
 ///
-/// The index assertions hold for a backend that can attribute a failure to
-/// one statement (native SQLite, PostgreSQL, sql.js). D1's `batch()` cannot
-/// (its failures carry no index, see [`TransactionError::statement`]), so a
-/// live D1 run of this check would need the backend to declare that.
-///
-/// [`TransactionError::statement`]: super::service::TransactionError::statement
+/// A backend that cannot attribute a failure to one statement (see
+/// [`TransactionError::statement`]) declares it
+/// ([`DeclaredDifferences::names_no_failed_statement`]), and every index below
+/// is asserted to be absent.
 ///
 /// The cases:
 /// - DML, an `ALTER TABLE` and two `CREATE TABLE`s before a refused fifth
@@ -4091,7 +4215,7 @@ async fn drop_all(svc: &dyn DatabaseService, tables: &[&str]) {
 ///   empty afterwards rather than failing on a stale "present": the cache was
 ///   cleared on every backend, Postgres included (which decodes JSON by its
 ///   column type and so does not need the cache for the read above).
-async fn check_raw_transaction(svc: &dyn DatabaseService) {
+async fn check_raw_transaction(svc: &dyn DatabaseService, differences: DeclaredDifferences) {
     drop_all(
         svc,
         &[
@@ -4132,7 +4256,7 @@ async fn check_raw_transaction(svc: &dyn DatabaseService) {
         .expect_err("creating conf_tx_a twice is refused");
     assert_eq!(
         err.statement,
-        Some(4),
+        differences.failed_statement(4),
         "the fifth statement failed: {err:?}"
     );
     assert!(
@@ -4169,7 +4293,7 @@ async fn check_raw_transaction(svc: &dyn DatabaseService) {
         ])
         .await
         .expect_err("the claim is taken");
-    assert_eq!(err.statement, Some(0), "{err:?}");
+    assert_eq!(err.statement, differences.failed_statement(0), "{err:?}");
     assert!(
         matches!(&err.error, DatabaseError::AlreadyExists(msg) if msg.contains("conf_tx_claims")),
         "a taken key is AlreadyExists with the backend's message: {err:?}"
@@ -4203,7 +4327,7 @@ async fn check_raw_transaction(svc: &dyn DatabaseService) {
         ])
         .await
         .expect_err("the rows violate the index");
-    assert_eq!(err.statement, Some(1), "{err:?}");
+    assert_eq!(err.statement, differences.failed_statement(1), "{err:?}");
     assert!(
         matches!(&err.error, DatabaseError::AlreadyExists(msg) if msg.contains("conf_tx_dups")),
         "an index the data violates is AlreadyExists at its own index: {err:?}"
@@ -4334,10 +4458,13 @@ async fn ddl_transaction_via_handler(
 
 /// Through the host op a block calls, a failed statement keeps what a
 /// migration runner needs: the classified code (a taken key is
-/// `AlreadyExists`), the statement's position, and the backend's message.
-/// The other ops scrub a duplicate key's message to a fixed string; this one
-/// must not.
-async fn check_raw_transaction_through_the_host_op(svc: &dyn DatabaseService) {
+/// `AlreadyExists`), the statement's position where the backend knows it, and
+/// the backend's message. The other ops scrub a duplicate key's message to a
+/// fixed string; this one must not.
+async fn check_raw_transaction_through_the_host_op(
+    svc: &dyn DatabaseService,
+    differences: DeclaredDifferences,
+) {
     drop_all(svc, &["conf_tx_wire", "conf_tx_wire_after"]).await;
     svc.ensure_schema_table(&keyed_table("conf_tx_wire", &[]))
         .await
@@ -4366,8 +4493,8 @@ async fn check_raw_transaction_through_the_host_op(svc: &dyn DatabaseService) {
     assert_eq!(err.code, ErrorCode::AlreadyExists, "{err:?}");
     assert_eq!(
         wire::failed_statement_index(&err),
-        Some(0),
-        "the error names the statement: {err:?}"
+        differences.failed_statement(0),
+        "what the backend says of the statement reaches the caller: {err:?}"
     );
     assert!(
         err.message.contains("conf_tx_wire"),
@@ -4390,7 +4517,11 @@ async fn check_raw_transaction_through_the_host_op(svc: &dyn DatabaseService) {
     .await
     .expect_err("no such table");
     assert_eq!(err.code, ErrorCode::Internal, "{err:?}");
-    assert_eq!(wire::failed_statement_index(&err), Some(1), "{err:?}");
+    assert_eq!(
+        wire::failed_statement_index(&err),
+        differences.failed_statement(1),
+        "{err:?}"
+    );
     assert!(
         err.message.contains("conf_tx_wire_missing"),
         "the backend's message, not a scrubbed one: {err:?}"

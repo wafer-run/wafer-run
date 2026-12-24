@@ -3,10 +3,12 @@
 //!
 //! This is the reference invocation of
 //! [`wafer_core::interfaces::database::conformance::run_conformance`]. The same
-//! call is what impresspress's D1 and browser-WASM adapters use to prove they
+//! suite is what impresspress's D1 and browser-WASM adapters use to prove they
 //! have not drifted from the native backends — if any op there silently
 //! no-ops or fails open, the corresponding assertion in the shared suite
-//! fails.
+//! fails. Those two are reached through JavaScript and answer a few things
+//! differently for it; [`declared_differences`] is the reference for such a
+//! backend.
 //!
 //! [`DatabaseService`]: wafer_core::interfaces::database::service::DatabaseService
 
@@ -94,6 +96,303 @@ async fn sqlite_is_conformant_under_d1s_limits_file_backed() {
     );
     run_conformance(&svc).await;
     let _ = std::fs::remove_file(&path);
+}
+
+/// The suite on a backend that differs because of what it is reached through,
+/// and says so.
+mod declared_differences {
+    use wafer_block_sqlite::service::{SQLiteDatabaseService, StatementLimits};
+    use wafer_core::interfaces::database::{
+        codec::JsonColumns,
+        conformance::{run_conformance_with, DeclaredDifferences, WholeNumbers},
+        exec::{DbExec, TxOp, TxResult},
+        schema_cache::SchemaCache,
+        service::{Column, DatabaseError, Record, TransactionError},
+    };
+    use wafer_sql_utils::Backend;
+
+    /// SQLite reached through JavaScript, as Cloudflare D1 and sql.js are.
+    struct ThroughJavaScript {
+        sqlite: SQLiteDatabaseService,
+        /// Whether a whole number is bound as an integer. Every other number
+        /// is bound as floating point.
+        binds_as_an_integer: fn(i64) -> bool,
+        /// Whether a failed transaction names the statement that failed.
+        names_the_failed_statement: bool,
+    }
+
+    /// What [`ThroughJavaScript::d1`] has to declare.
+    const D1: DeclaredDifferences = DeclaredDifferences {
+        names_no_failed_statement: true,
+        binds_as_floating_point: WholeNumbers::All,
+    };
+
+    /// What [`ThroughJavaScript::sql_js`] has to declare.
+    const SQL_JS: DeclaredDifferences = DeclaredDifferences {
+        names_no_failed_statement: false,
+        binds_as_floating_point: WholeNumbers::Beyond32Bits,
+    };
+
+    impl ThroughJavaScript {
+        /// As a Worker reaches Cloudflare D1: under D1's limits, with every
+        /// number bound as floating point, and with a failed transaction that
+        /// names no statement.
+        fn d1() -> Self {
+            Self {
+                sqlite: SQLiteDatabaseService::open_in_memory_with_limits(StatementLimits::D1)
+                    .expect("open in-memory sqlite with D1's limits"),
+                binds_as_an_integer: |_| false,
+                names_the_failed_statement: false,
+            }
+        }
+
+        /// As a page reaches sql.js: with a number bound as an integer when it
+        /// is one of 32 bits.
+        fn sql_js() -> Self {
+            Self {
+                sqlite: SQLiteDatabaseService::open_in_memory().expect("open in-memory sqlite"),
+                binds_as_an_integer: |n| i32::try_from(n).is_ok(),
+                names_the_failed_statement: true,
+            }
+        }
+
+        /// `params` as the database has them after JavaScript has held them.
+        fn bound(&self, params: &[serde_json::Value]) -> Vec<serde_json::Value> {
+            params
+                .iter()
+                .map(|value| {
+                    let (whole, number) = match value {
+                        serde_json::Value::Bool(b) => (Some(i64::from(*b)), Some(f64::from(*b))),
+                        serde_json::Value::Number(n) => (n.as_i64(), n.as_f64()),
+                        other => return other.clone(),
+                    };
+                    match whole {
+                        Some(n) if (self.binds_as_an_integer)(n) => serde_json::json!(n),
+                        _ => serde_json::json!(number),
+                    }
+                })
+                .collect()
+        }
+    }
+
+    #[wafer_block::wafer_async_trait]
+    impl DbExec for ThroughJavaScript {
+        const BACKEND: Backend = Backend::Sqlite;
+
+        fn schema_cache(&self) -> Option<&SchemaCache> {
+            self.sqlite.schema_cache()
+        }
+
+        async fn run_fetch(
+            &self,
+            sql: &str,
+            params: &[serde_json::Value],
+            json: &JsonColumns,
+        ) -> Result<Vec<Record>, DatabaseError> {
+            self.sqlite.run_fetch(sql, &self.bound(params), json).await
+        }
+
+        async fn run_fetch_one(
+            &self,
+            sql: &str,
+            params: &[serde_json::Value],
+            json: &JsonColumns,
+        ) -> Result<Record, DatabaseError> {
+            self.sqlite
+                .run_fetch_one(sql, &self.bound(params), json)
+                .await
+        }
+
+        async fn run_execute(
+            &self,
+            sql: &str,
+            params: &[serde_json::Value],
+        ) -> Result<i64, DatabaseError> {
+            self.sqlite.run_execute(sql, &self.bound(params)).await
+        }
+
+        async fn run_execute_returning(
+            &self,
+            sql: &str,
+            params: &[serde_json::Value],
+            json: &JsonColumns,
+        ) -> Result<Vec<Record>, DatabaseError> {
+            self.sqlite
+                .run_execute_returning(sql, &self.bound(params), json)
+                .await
+        }
+
+        async fn run_scalar_i64(
+            &self,
+            sql: &str,
+            params: &[serde_json::Value],
+        ) -> Result<i64, DatabaseError> {
+            self.sqlite.run_scalar_i64(sql, &self.bound(params)).await
+        }
+
+        async fn run_scalar_f64(
+            &self,
+            sql: &str,
+            params: &[serde_json::Value],
+        ) -> Result<f64, DatabaseError> {
+            self.sqlite.run_scalar_f64(sql, &self.bound(params)).await
+        }
+
+        async fn run_transaction(
+            &self,
+            ops: &[TxOp<'_>],
+        ) -> Result<Vec<TxResult>, TransactionError> {
+            let bound: Vec<_> = ops
+                .iter()
+                .map(|op| match op {
+                    TxOp::Execute { params, .. } | TxOp::Returning { params, .. } => {
+                        self.bound(params)
+                    }
+                })
+                .collect();
+            let ops: Vec<_> = ops
+                .iter()
+                .zip(&bound)
+                .map(|(op, params)| match *op {
+                    TxOp::Execute { sql, .. } => TxOp::Execute { sql, params },
+                    TxOp::Returning { sql, json, .. } => TxOp::Returning { sql, params, json },
+                })
+                .collect();
+            self.sqlite.run_transaction(&ops).await.map_err(|failed| {
+                if self.names_the_failed_statement {
+                    failed
+                } else {
+                    TransactionError::whole(failed.error)
+                }
+            })
+        }
+    }
+
+    wafer_core::forward_database_service! {
+        impl DatabaseService for ThroughJavaScript {
+            forward_to DbExec;
+
+            ops {
+                get: forward,
+                list: forward,
+                create: forward,
+                create_many: forward,
+                update: forward,
+                delete: forward,
+                count: forward,
+                sum: forward,
+                query_raw: forward,
+                exec_raw: forward,
+                exec_raw_transaction: forward,
+                delete_where: forward,
+                delete_where_count: forward,
+                take_where: forward,
+                update_where: forward,
+                update_where_count: forward,
+                increment_field_where: forward,
+                upsert: forward,
+                aggregate: forward,
+                batch: forward,
+                insert_guarded: forward,
+                update_guarded: forward,
+                ensure_schema_table: forward,
+                ensure_schema_tables: inherit,
+                schema_table_exists: forward,
+                schema_columns: forward,
+                schema_drop_table: custom,
+                schema_add_column: custom,
+                catalog_tables: forward,
+                catalog_columns: forward,
+                catalog_row_count: forward,
+            }
+
+            async fn schema_drop_table(&self, name: &str) -> Result<(), DatabaseError> {
+                self.sqlite.schema_drop_table(name).await
+            }
+
+            async fn schema_add_column(
+                &self,
+                table: &str,
+                column: &Column,
+            ) -> Result<(), DatabaseError> {
+                self.sqlite.schema_add_column(table, column).await
+            }
+        }
+    }
+
+    /// Everything a backend does not declare, it answers as the others do.
+    #[tokio::test]
+    async fn a_backend_reached_as_d1_is_conformant() {
+        run_conformance_with(&ThroughJavaScript::d1(), D1).await;
+    }
+
+    #[tokio::test]
+    async fn a_backend_reached_as_sql_js_is_conformant() {
+        run_conformance_with(&ThroughJavaScript::sql_js(), SQL_JS).await;
+    }
+
+    /// The suite fails on a difference that is not declared, each on its own.
+    #[tokio::test]
+    #[should_panic(expected = "the fifth statement failed")]
+    async fn a_failed_statement_without_a_name_has_to_be_declared() {
+        let numbers_only = DeclaredDifferences {
+            names_no_failed_statement: false,
+            ..D1
+        };
+        run_conformance_with(&ThroughJavaScript::d1(), numbers_only).await;
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "4 elements")]
+    async fn numbers_bound_as_floating_point_have_to_be_declared() {
+        let statements_only = DeclaredDifferences {
+            binds_as_floating_point: WholeNumbers::None,
+            ..D1
+        };
+        run_conformance_with(&ThroughJavaScript::d1(), statements_only).await;
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "for the number 1766000000000")]
+    async fn large_numbers_bound_as_floating_point_have_to_be_declared() {
+        let nothing = DeclaredDifferences::default();
+        run_conformance_with(&ThroughJavaScript::sql_js(), nothing).await;
+    }
+
+    /// The suite fails on a declaration the backend does not live up to, so
+    /// one that has become untrue does not stay.
+    #[tokio::test]
+    #[should_panic(expected = "the fifth statement failed")]
+    async fn a_backend_that_names_the_failed_statement_cannot_declare_otherwise() {
+        let svc = SQLiteDatabaseService::open_in_memory().expect("open in-memory sqlite");
+        let declared = DeclaredDifferences {
+            names_no_failed_statement: true,
+            ..DeclaredDifferences::default()
+        };
+        run_conformance_with(&svc, declared).await;
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "4 elements")]
+    async fn a_backend_that_binds_whole_numbers_cannot_declare_otherwise() {
+        let svc = SQLiteDatabaseService::open_in_memory().expect("open in-memory sqlite");
+        let declared = DeclaredDifferences {
+            binds_as_floating_point: WholeNumbers::All,
+            ..DeclaredDifferences::default()
+        };
+        run_conformance_with(&svc, declared).await;
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "for the number 1766000000000")]
+    async fn a_backend_that_binds_large_whole_numbers_cannot_declare_otherwise() {
+        let svc = SQLiteDatabaseService::open_in_memory().expect("open in-memory sqlite");
+        let declared = DeclaredDifferences {
+            binds_as_floating_point: WholeNumbers::Beyond32Bits,
+            ..DeclaredDifferences::default()
+        };
+        run_conformance_with(&svc, declared).await;
+    }
 }
 
 /// Two services opened on one file — two processes' worth of connections and
