@@ -9,11 +9,14 @@
 #   ./scripts/check.sh              # run all steps
 #   ./scripts/check.sh <step>...    # run only the named steps
 #
-# Steps: fixtures fmt clippy test postgres wasm bindings audit coverage
+# Steps: fixtures fmt clippy test postgres wasm bindings audit coverage windows
 #
 # coverage runs only when named (it needs cargo-llvm-cov); CI's
 # push-to-main Coverage job runs `fixtures coverage`, as the Tests job runs
 # `fixtures test`, so both run the tests against the same fixtures.
+#
+# windows runs only when named, on a Windows machine (CI's Windows job): it
+# uses both of the platform's linkers.
 #
 # The postgres step runs the shared DatabaseService conformance suite
 # against a live PostgreSQL server named by WAFER_CONFORMANCE_POSTGRES_URL
@@ -318,6 +321,21 @@ run_coverage() {
     cargo llvm-cov --locked --workspace --exclude wafer-run --lcov --output-path lcov.info
 }
 
+# Whether a block registered with `register_static_block!` is in the program
+# is up to the linker. So the test of it runs with both Windows toolchains, as
+# a debug build and in the profile programs are released with (LTO, one unit,
+# stripped).
+run_windows() {
+    local target
+    for target in x86_64-pc-windows-msvc x86_64-pc-windows-gnu; do
+        rustup target add "$target"
+        echo "==> Linked blocks are registered ($target, debug)"
+        cargo test --locked -p wafer-block --test static_blocks_linked --target "$target"
+        echo "==> Linked blocks are registered ($target, release)"
+        cargo test --locked --release -p wafer-block --test static_blocks_linked --target "$target"
+    done
+}
+
 run_audit() {
     echo "==> Security audit"
     cargo audit
@@ -353,8 +371,9 @@ else
             bindings) run_bindings ;;
             audit) run_audit ;;
             coverage) run_coverage ;;
+            windows) run_windows ;;
             *)
-                echo "error: unknown step '$step' (valid: fixtures fmt clippy test postgres wasm bindings audit coverage)" >&2
+                echo "error: unknown step '$step' (valid: fixtures fmt clippy test postgres wasm bindings audit coverage windows)" >&2
                 exit 2
                 ;;
         esac

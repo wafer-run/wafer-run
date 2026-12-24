@@ -3308,6 +3308,10 @@
 
 ### Fixed
 
+- On Windows with the GNU toolchain a program has the blocks of the crates it
+  links (`register_static_block!`, `#[wafer_block]`), as on every other native
+  target. Nobody has to change anything. An entry made with the `linkme`
+  attribute directly is still left to the linker there.
 - `storage.put` sends an object's bytes as a MessagePack byte string, so a
   request is as large as the object plus a few dozen bytes, whatever the
   bytes are. The Rust types stay the same, and old and new guests and hosts

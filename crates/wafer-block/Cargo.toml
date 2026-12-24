@@ -45,6 +45,9 @@ tokio-stream = { version = "0.1", default-features = false }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+# `tests/static_blocks_linked.rs`: a block crate a program names and does not
+# use otherwise.
+wafer-block-readonly-guard = { path = "../wafer-block-readonly-guard" }
 
 # Platform-aware spawn for OutputStream::from_producer.
 # Native: tokio/rt for tokio::spawn. WASM: wasm-bindgen-futures for spawn_local.

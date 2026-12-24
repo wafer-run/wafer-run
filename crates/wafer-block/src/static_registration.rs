@@ -4,7 +4,8 @@
 //! `linkme` uses an ELF section that the linker preserves even when no
 //! code-level reference exists from the consumer binary, unlike `inventory`
 //! which gets linker-DCE'd for standalone crates whose only consumer reference
-//! was a `pub fn register()` call.
+//! was a `pub fn register()` call. GNU ld for Windows is the exception, and
+//! `register_static_block!` keeps its entries there.
 //!
 //! The `#[wafer_block]` proc-macro emits one of these entries per annotated
 //! block, gated on `cfg(not(target_arch = "wasm32"))` so WASM guest builds
