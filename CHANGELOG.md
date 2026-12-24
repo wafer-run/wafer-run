@@ -2597,8 +2597,10 @@
   to a text column reads back as its digits.
 - `wafer_block_sqlite::service::StatementLimits`: the most one statement may
   ask of SQLite, in bound values, bytes of a `LIKE`/`GLOB` pattern, bytes of
-  one value and bytes of the statement. `StatementLimits::D1` holds
-  Cloudflare D1's documented limits (100, 50, 2,000,000 and 100,000).
+  one value, bytes of the statement, levels of an expression, terms of a
+  compound `SELECT`, columns, and arguments of a function.
+  `StatementLimits::D1` holds Cloudflare D1's limits (100, 50, 2,000,000,
+  100,000, 100, 5, 100 and 127).
   `SQLiteDatabaseService::open_with_limits` and `open_in_memory_with_limits`
   open a service that holds its write connection and every reader to them, so
   a native test refuses what D1 refuses. `open` and `open_in_memory` keep

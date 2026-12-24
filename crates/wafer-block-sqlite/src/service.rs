@@ -64,15 +64,46 @@ pub struct StatementLimits {
     pub value_bytes: i32,
     /// Bytes in the text of one statement.
     pub statement_bytes: i32,
+    /// Levels in one expression. A chain of comparisons joined by `AND` or by
+    /// `OR` has one more than it has comparisons.
+    pub expression_depth: i32,
+    /// `SELECT`s that `UNION`, `UNION ALL`, `INTERSECT` and `EXCEPT` join to
+    /// one. The rows of a `VALUES` do not count.
+    pub compound_select_terms: i32,
+    /// Columns in one table and in one result, and terms in an `ORDER BY` or a
+    /// `GROUP BY`.
+    pub columns: i32,
+    /// Arguments of one function call.
+    pub function_arguments: i32,
 }
 
 impl StatementLimits {
-    /// Cloudflare D1's documented limits.
+    /// Cloudflare D1's limits.
+    ///
+    /// The numbers come from its documentation
+    /// (<https://developers.cloudflare.com/d1/platform/limits/>, read on
+    /// 2026-12-24) and from the local D1 of Miniflare 4.20260730.0 (workerd
+    /// 1.20260730.1), measured on the same day. Beside each one is which of
+    /// the two gives it. Where they disagree the smaller one counts.
     pub const D1: Self = Self {
+        // Both.
         bound_values: 100,
+        // Both.
         like_pattern_bytes: 50,
+        // The documentation. The local D1 takes 2,200,000.
         value_bytes: 2_000_000,
+        // Both.
         statement_bytes: 100_000,
+        // The local D1, which takes a chain of 99 comparisons and refuses one
+        // of 100. The documentation does not name this limit.
+        expression_depth: 100,
+        // Both.
+        compound_select_terms: 5,
+        // Both, for a table and for a result. The local D1, for an `ORDER BY`
+        // and a `GROUP BY`.
+        columns: 100,
+        // Both.
+        function_arguments: 127,
     };
 
     /// Hold every later statement on `db` to these limits.
@@ -85,6 +116,13 @@ impl StatementLimits {
             ),
             (Limit::SQLITE_LIMIT_LENGTH, self.value_bytes),
             (Limit::SQLITE_LIMIT_SQL_LENGTH, self.statement_bytes),
+            (Limit::SQLITE_LIMIT_EXPR_DEPTH, self.expression_depth),
+            (
+                Limit::SQLITE_LIMIT_COMPOUND_SELECT,
+                self.compound_select_terms,
+            ),
+            (Limit::SQLITE_LIMIT_COLUMN, self.columns),
+            (Limit::SQLITE_LIMIT_FUNCTION_ARG, self.function_arguments),
         ] {
             db.set_limit(limit, most)
                 .map_err(|e| step_error("set statement limits", &e))?;
@@ -2414,7 +2452,7 @@ mod tests {
 
     /// Every connection of a service opened with [`StatementLimits::D1`],
     /// the write connection and each reader, takes a statement at each of
-    /// the four limits and refuses one just past it.
+    /// the limits and refuses one just past it.
     #[tokio::test]
     async fn a_service_opened_with_d1s_limits_refuses_what_d1_refuses() {
         let path = tempdb_path("d1-limits");
@@ -2437,6 +2475,11 @@ mod tests {
         };
         let like = "SELECT 1 WHERE 'a' LIKE ?".to_string();
         let one_value = "SELECT length(?)".to_string();
+        let a_chain =
+            |terms: usize| format!("SELECT 1 WHERE {}", vec!["1 = 1"; terms].join(" OR "));
+        let a_compound = |terms: usize| vec!["SELECT 1"; terms].join(" UNION ALL ");
+        let a_row = |columns: usize| format!("SELECT {}", vec!["1"; columns].join(", "));
+        let a_call = |arguments: usize| format!("SELECT max({})", vec!["1"; arguments].join(", "));
         // A statement at a limit, the same past it, and SQLite's refusal.
         let cases = [
             (
@@ -2459,6 +2502,26 @@ mod tests {
                 (a_statement(100_001), Vec::new()),
                 "statement too long",
             ),
+            (
+                (a_chain(99), Vec::new()),
+                (a_chain(100), Vec::new()),
+                "Expression tree is too large (maximum depth 100)",
+            ),
+            (
+                (a_compound(5), Vec::new()),
+                (a_compound(6), Vec::new()),
+                "too many terms in compound SELECT",
+            ),
+            (
+                (a_row(100), Vec::new()),
+                (a_row(101), Vec::new()),
+                "too many columns in result set",
+            ),
+            (
+                (a_call(127), Vec::new()),
+                (a_call(128), Vec::new()),
+                "too many arguments on function max",
+            ),
         ];
 
         for svc in [&in_memory, &file_backed] {
@@ -2471,6 +2534,21 @@ mod tests {
                     assert!(err.to_string().contains(refusal), "{refusal}: {err}");
                 }
             }
+
+            let a_table = |columns: usize| {
+                let columns: Vec<String> = (0..columns).map(|i| format!("c{i} TEXT")).collect();
+                format!("CREATE TABLE wide ({})", columns.join(", "))
+            };
+            let err = DatabaseService::exec_raw(svc, &a_table(101), &[])
+                .await
+                .expect_err("a table of 101 columns");
+            assert!(
+                err.to_string().contains("too many columns on wide"),
+                "{err}"
+            );
+            DatabaseService::exec_raw(svc, &a_table(100), &[])
+                .await
+                .expect("a table of 100 columns");
         }
         let _ = std::fs::remove_file(&path);
     }
