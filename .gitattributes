@@ -1,0 +1,2 @@
+# Shell scripts run on Windows too (Git Bash), which cannot read CRLF line ends.
+*.sh text eol=lf

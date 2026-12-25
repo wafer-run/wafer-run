@@ -126,7 +126,8 @@ pub use validation::{
 /// config to construct), you can use the `linkme` attribute directly against
 /// `wafer_block::STATIC_BLOCK_REGISTRATIONS` with `#[linkme(crate = $crate::linkme)]`.
 /// That is an internal API — prefer wrapping the config in the block's
-/// `Block::setup` lifecycle instead.
+/// `Block::setup` lifecycle instead. It also leaves the entry to the linker:
+/// on Windows with the GNU toolchain only this macro keeps it.
 ///
 /// ## `wasm32`
 ///
@@ -151,6 +152,28 @@ macro_rules! register_static_block {
                         ::std::sync::Arc::new(<$ty>::new()) as ::std::sync::Arc<dyn $crate::Block>
                     },
                 };
+
+            // GNU ld for Windows drops a section that nothing refers to, and
+            // nothing refers to a `linkme` entry: the slice finds its entries
+            // by where they lie. So this item refers to the entry, from a
+            // section that linker always keeps: the functions the C runtime
+            // calls before `main`. Remove it when `linkme` keeps its entries
+            // there itself (dtolnay/linkme#25).
+            //
+            // The reference reaches the linker in every profile: `#[used]`
+            // keeps the item in the object file, and a volatile read is
+            // guaranteed not to be elided. MSVC's linker keeps the entries
+            // without it: `scripts/check.sh windows` tests both.
+            #[cfg(all(windows, target_env = "gnu"))]
+            #[used]
+            #[link_section = ".CRT$XCU"]
+            static KEEP_REGISTRATION: extern "C" fn() = {
+                extern "C" fn read_registration() {
+                    // SAFETY: a field of a static is valid to read.
+                    unsafe { ::core::ptr::read_volatile(&raw const REGISTRATION.name) };
+                }
+                read_registration
+            };
         };
     };
 }

@@ -232,6 +232,29 @@ jobs:
       - name: Bindings
         run: ./scripts/check.sh bindings
 
+  # The blocks that register at link time, with both Windows toolchains: what
+  # stays in a program is up to its linker. See run_windows in
+  # scripts/check.sh.
+  windows:
+    name: Linked Blocks (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup toolchain install
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: windows
+
+      - name: Linked blocks are registered
+        shell: bash
+        run: ./scripts/check.sh windows
+
   # audit.yml is also scheduled weekly on its own, so a new advisory
   # against an unchanged Cargo.lock is reported without waiting for a PR.
   audit:
@@ -252,6 +275,7 @@ jobs:
       - postgres
       - wasm
       - bindings
+      - windows
       - audit
     runs-on: ubuntu-latest
     steps:

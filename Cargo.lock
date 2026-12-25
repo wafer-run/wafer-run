@@ -6119,6 +6119,7 @@ dependencies = [
  "tracing",
  "url",
  "wafer-block-macro",
+ "wafer-block-readonly-guard",
  "wasm-bindgen-futures",
  "wasm-bindgen-test",
 ]
