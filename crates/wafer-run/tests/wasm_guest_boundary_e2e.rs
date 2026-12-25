@@ -333,10 +333,7 @@ async fn a_guest_step_cannot_replace_the_security_headers() {
     // message's response meta.
     let next = out.expect("the flow must respond");
     for (key, expected) in [
-        (
-            "resp.header.Strict-Transport-Security",
-            "max-age=31536000; includeSubDomains; preload",
-        ),
+        ("resp.header.Strict-Transport-Security", "max-age=31536000"),
         ("resp.header.X-Frame-Options", "DENY"),
         ("resp.header.X-Content-Type-Options", "nosniff"),
         (

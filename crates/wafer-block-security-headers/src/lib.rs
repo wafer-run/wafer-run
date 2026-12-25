@@ -257,14 +257,12 @@ impl Block for SecurityHeadersBlock {
             "strict-origin-when-cross-origin",
         );
         out_msg.set_meta("resp.header.Content-Security-Policy", csp);
-        // SEC-086: include `preload` so the policy is eligible for the
-        // HSTS preload list (https://hstspreload.org). Submission to the
-        // list is a separate manual step; emitting the directive is the
-        // prerequisite.
-        out_msg.set_meta(
-            "resp.header.Strict-Transport-Security",
-            "max-age=31536000; includeSubDomains; preload",
-        );
+        // For the host that answers, and no other: whoever serves this site
+        // decides for the domain's subdomains (`includeSubDomains`) and for
+        // the browsers' built-in list (`preload`), which are promises about
+        // hosts this runtime does not serve. A later step that sends its own
+        // value adds to this one.
+        out_msg.set_meta("resp.header.Strict-Transport-Security", "max-age=31536000");
         out_msg.set_meta(
             "resp.header.Permissions-Policy",
             "camera=(), microphone=(), geolocation=()",
@@ -975,7 +973,7 @@ mod tests {
             .contains("frame-ancestors 'none'"));
         assert_eq!(
             msg.get_meta("resp.header.Strict-Transport-Security"),
-            "max-age=31536000; includeSubDomains; preload"
+            "max-age=31536000"
         );
         assert_eq!(
             msg.get_meta("resp.header.Permissions-Policy"),

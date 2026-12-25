@@ -15,6 +15,8 @@
 //! Cross-job atomicity never existed under the mutex either — each call took
 //! its own lock — so nothing is lost by queueing.
 
+use std::thread::JoinHandle;
+
 use rusqlite::Connection;
 use tokio::sync::{mpsc, oneshot};
 
@@ -34,11 +36,28 @@ type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 
 /// Handle to a dedicated thread owning one `rusqlite::Connection`.
 ///
-/// Dropping every handle closes the channel; the worker finishes queued
-/// jobs, then exits and drops the connection.
-#[derive(Clone)]
+/// Dropping it closes the channel and waits for the thread: the worker
+/// finishes the queued jobs, closes the connection and exits. So once the
+/// handle is gone the connection is closed, and a process that ends right
+/// after has let SQLite do its work at close (the last connection to a file
+/// in WAL mode writes the log back into the file).
 pub(crate) struct ConnWorker {
-    tx: mpsc::Sender<Job>,
+    /// `None` only while the handle is being dropped.
+    tx: Option<mpsc::Sender<Job>>,
+    /// `None` only while the handle is being dropped.
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for ConnWorker {
+    fn drop(&mut self) {
+        // The thread ends when the channel closes, so the sender goes first.
+        drop(self.tx.take());
+        if let Some(thread) = self.thread.take() {
+            // An error is a job's panic, which its caller was told about when
+            // the job's reply never came.
+            let _ = thread.join();
+        }
+    }
 }
 
 impl ConnWorker {
@@ -46,7 +65,7 @@ impl ConnWorker {
     /// (shows up in stack dumps / `ps -T`).
     pub(crate) fn spawn(conn: Connection, name: &str) -> Self {
         let (tx, mut rx) = mpsc::channel::<Job>(QUEUE_CAP);
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name(name.to_string())
             .spawn(move || {
                 let mut conn = conn;
@@ -55,7 +74,10 @@ impl ConnWorker {
                 }
             })
             .expect("failed to spawn sqlite connection worker thread");
-        Self { tx }
+        Self {
+            tx: Some(tx),
+            thread: Some(thread),
+        }
     }
 
     /// Run `f` on the worker thread and await its result.
@@ -76,14 +98,15 @@ impl ConnWorker {
             // where a cancelled future could not undo an executed call.
             let _ = respond.send(f(conn));
         });
-        self.tx.send(job).await.map_err(|_| ())?;
+        let tx = self.tx.as_ref().ok_or(())?;
+        tx.send(job).await.map_err(|_| ())?;
         rx.await.map_err(|_| ())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{sync::Arc, time::Duration};
 
     use super::*;
 
@@ -152,9 +175,9 @@ mod tests {
     /// the worker drains the channel before exiting (no lost work).
     #[tokio::test]
     async fn drop_after_enqueue_still_answers_queued_job() {
-        let worker = mem_worker();
+        let worker = Arc::new(mem_worker());
         let pending = {
-            let w = worker.clone();
+            let w = Arc::clone(&worker);
             tokio::spawn(async move { w.run(|_conn| 42_i32).await })
         };
         drop(worker);
@@ -168,10 +191,10 @@ mod tests {
     /// Concurrent callers all get their own results back (reply routing).
     #[tokio::test(flavor = "multi_thread")]
     async fn concurrent_jobs_route_replies_to_their_callers() {
-        let worker = mem_worker();
+        let worker = Arc::new(mem_worker());
         let mut handles = Vec::new();
         for i in 0..32_i64 {
-            let w = worker.clone();
+            let w = Arc::clone(&worker);
             handles.push(tokio::spawn(async move { w.run(move |_conn| i).await }));
         }
         for (i, h) in handles.into_iter().enumerate() {

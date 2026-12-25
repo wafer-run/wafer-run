@@ -4,6 +4,14 @@
 
 ### Breaking changes
 
+- **`wafer-run/security-headers` sends `Strict-Transport-Security:
+  max-age=31536000`,** without `includeSubDomains; preload`. The header is
+  about the host that answers and leaves the domain's other hosts to whoever
+  runs them. A response that sends its own value with either word still gets
+  it, for the executor adds the two values up (the stricter of each part).
+  A browser that has seen the old value forgets the subdomains at its next
+  visit over HTTPS.
+
 - **On SQLite and Cloudflare D1 long lists and long text filters fit D1's
   limits:** 100 bound values in a statement and 50 bytes in a `LIKE` or
   `GLOB` pattern. A caller that compares the SQL text or its parameters sees
@@ -3307,6 +3315,15 @@
   read-only.
 
 ### Fixed
+
+- **After a clean stop the SQLite database file holds everything.** Dropping
+  `SQLiteDatabaseService` or `SqliteVecService` now closes its connections
+  before the drop returns, the read-only ones first. The last connection to
+  close writes the `-wal` file back into the database, so once the runtime is
+  shut down and dropped the `-wal` and `-shm` files are gone, and a copy of
+  the one file is complete. The drop waits for the jobs that are already
+  queued. A process that is killed leaves both files, as before, and the next
+  start reads them.
 
 - On Windows with the GNU toolchain a program has the blocks of the crates it
   links (`register_static_block!`, `#[wafer_block]`), as on every other native
