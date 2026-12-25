@@ -3324,7 +3324,14 @@
   name the filesystem cannot hold. So `wafer-run/web` serves `docs/index.html`
   at `/docs` from a folder on the disk, and answers 404 where there is no such
   page. A `put` where a folder is, or below an object, is `InvalidArgument`: a
-  filesystem has no place for both, where S3 has.
+  filesystem has no place for both, where S3 has. So is a `put` or a
+  `create_folder` with a name the filesystem cannot hold.
+- **Local storage: `list`, `get` and `delete` agree on symbolic links.** A link
+  to a file is an object, listed with the size of the file. A link to a folder,
+  or to nothing, is not listed. `delete` removes the link itself, whatever it
+  leads to, and leaves that alone.
+- **S3: the text about an object over the read cap names the caller's key,**
+  without the prefix it is stored under.
 - **A failure inside a storage backend answers with one sentence,** "internal
   storage error", and its detail is in the log, as with the database and the
   vector store. Whoever read a path or a bucket's name out of the message finds
