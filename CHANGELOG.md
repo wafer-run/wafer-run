@@ -3321,8 +3321,9 @@
   before the drop returns, the read-only ones first. The last connection to
   close writes the `-wal` file back into the database, so once the runtime is
   shut down and dropped the `-wal` and `-shm` files are gone, and a copy of
-  the one file is complete. The drop waits for the jobs that are already
-  queued. A process that is killed leaves both files, as before, and the next
+  the one file is complete. A read that is still running at the drop is
+  interrupted. The writes already queued get five seconds; one still running
+  after that is interrupted and rolled back, and the rest do not run. A process that is killed leaves both files, as before, and the next
   start reads them.
 
 - On Windows with the GNU toolchain a program has the blocks of the crates it

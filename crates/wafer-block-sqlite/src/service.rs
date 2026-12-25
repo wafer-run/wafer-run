@@ -18,7 +18,7 @@ use wafer_core::{
 };
 use wafer_sql_utils::{ddl, introspect, Backend};
 
-use crate::worker::{ConnWorker, WORKER_GONE};
+use crate::worker::{ConnWorker, READ_GRACE, WORKER_GONE, WRITE_GRACE};
 
 /// Read-only workers opened alongside the write connection for file-backed
 /// databases. WAL journaling allows readers to run concurrently with the
@@ -37,9 +37,11 @@ const READ_WORKERS: usize = 2;
 /// await channel sends and replies — SQLite I/O never runs on an executor
 /// thread (PERF-02).
 ///
-/// Dropping the service closes its connections before the drop returns. When
-/// no other connection has the file open, the file then holds everything, and
-/// its `-wal` and `-shm` files are gone.
+/// Dropping the service closes its connections before the drop returns. A read
+/// still running then is interrupted; the writes already queued get
+/// [`WRITE_GRACE`], and one still running after that is rolled back. When no
+/// other connection has the file open, the file then holds everything, and its
+/// `-wal` and `-shm` files are gone.
 pub struct SQLiteDatabaseService {
     // Fields are dropped in this order. The write connection closes last:
     // SQLite writes the log back into the file when the last connection
@@ -159,7 +161,7 @@ impl SQLiteDatabaseService {
     pub(crate) fn new(db: Connection) -> Self {
         apply_pragmas(&db);
         Self {
-            write: ConnWorker::spawn(db, "sqlite-write"),
+            write: ConnWorker::spawn(db, "sqlite-write", WRITE_GRACE),
             readers: Vec::new(),
             next_reader: AtomicUsize::new(0),
             schema_cache: SchemaCache::new(),
@@ -213,7 +215,11 @@ impl SQLiteDatabaseService {
                     if let Err(e) = rconn.execute_batch("PRAGMA busy_timeout=5000;") {
                         tracing::warn!(error = %e, "failed to set reader busy_timeout");
                     }
-                    readers.push(ConnWorker::spawn(rconn, &format!("sqlite-read-{i}")));
+                    readers.push(ConnWorker::spawn(
+                        rconn,
+                        &format!("sqlite-read-{i}"),
+                        READ_GRACE,
+                    ));
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "failed to open read-only sqlite reader; reads fall back to the write worker");
@@ -223,7 +229,7 @@ impl SQLiteDatabaseService {
         }
 
         Ok(Self {
-            write: ConnWorker::spawn(conn, "sqlite-write"),
+            write: ConnWorker::spawn(conn, "sqlite-write", WRITE_GRACE),
             readers,
             next_reader: AtomicUsize::new(0),
             schema_cache: SchemaCache::new(),

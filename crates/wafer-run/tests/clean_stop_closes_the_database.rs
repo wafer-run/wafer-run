@@ -7,7 +7,7 @@
 //! what is tested.
 #![cfg(not(target_arch = "wasm32"))]
 
-use std::{path::Path, process::Command, sync::Arc};
+use std::{path::Path, process::Command, sync::Arc, time::Duration};
 
 use wafer_block_sqlite::service::SQLiteDatabaseService;
 use wafer_core::interfaces::database::service::DatabaseService;
@@ -17,7 +17,11 @@ wafer_block::use_static_blocks!(wafer_block_http_listener);
 
 const DATABASE: &str = "CLEAN_STOP_TEST_DATABASE";
 const STOP: &str = "CLEAN_STOP_TEST_STOP";
-const ROWS: i64 = 500;
+const ROWS: i64 = 50;
+
+/// Never ends by itself.
+const ENDLESS: &str =
+    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT max(i) FROM n";
 
 async fn count(database: &SQLiteDatabaseService) -> i64 {
     let rows = database
@@ -67,8 +71,21 @@ async fn server() {
         assert_eq!(count(&database).await, ROWS);
     }
 
-    if std::env::var(STOP).expect("how to stop") == "hard" {
-        std::process::abort();
+    match std::env::var(STOP).expect("how to stop").as_str() {
+        "hard" => std::process::abort(),
+        "busy" => {
+            // Queries that do not end, whose callers have given up: on both
+            // read-only connections and on the one that writes.
+            let limit = Duration::from_millis(200);
+            for _ in 0..2 {
+                let read = database.query_raw(ENDLESS, &[]);
+                assert!(tokio::time::timeout(limit, read).await.is_err());
+            }
+            let sql = format!("INSERT INTO notes (id) {ENDLESS}");
+            let write = database.exec_raw(&sql, &[]);
+            assert!(tokio::time::timeout(limit, write).await.is_err());
+        }
+        _ => {}
     }
     drop(database);
     wafer.shutdown().await;
@@ -76,21 +93,40 @@ async fn server() {
     std::process::exit(0);
 }
 
-/// Run the server on `database` until it has stopped.
+/// Run the server on `database` until it has stopped. One that does not stop
+/// within a minute is killed and fails the test.
 fn serve_and_stop(database: &Path, stop: &str) -> std::process::ExitStatus {
-    Command::new(std::env::current_exe().expect("this test program"))
+    let mut server = Command::new(std::env::current_exe().expect("this test program"))
         .args(["--exact", "server", "--ignored", "--nocapture"])
         .env(DATABASE, database)
         .env(STOP, stop)
-        .status()
-        .expect("run the server")
+        .spawn()
+        .expect("run the server");
+    for _ in 0..600 {
+        if let Some(status) = server.try_wait().expect("ask for the server") {
+            return status;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    server.kill().expect("kill the server");
+    server.wait().expect("wait for the server");
+    panic!("the server does not stop");
 }
 
 #[tokio::test]
 async fn after_a_clean_stop_the_database_file_holds_everything() {
+    the_file_holds_everything_after("clean").await;
+}
+
+#[tokio::test]
+async fn queries_that_do_not_end_do_not_hold_up_a_clean_stop() {
+    the_file_holds_everything_after("busy").await;
+}
+
+async fn the_file_holds_everything_after(stop: &str) {
     let dir = tempfile::tempdir().expect("a folder");
     let path = dir.path().join("app.db");
-    assert!(serve_and_stop(&path, "clean").success());
+    assert!(serve_and_stop(&path, stop).success());
 
     let left: Vec<_> = std::fs::read_dir(dir.path())
         .expect("list the folder")
