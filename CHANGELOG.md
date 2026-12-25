@@ -3318,6 +3318,18 @@
 
 ### Fixed
 
+- **Local storage: the key of a folder is not an object.** `get`,
+  `get_streaming` and `delete` answer `NotFound` for it, as S3 does for a key
+  it does not have, and also for a key below an object (`a.txt/b`) and for a
+  name the filesystem cannot hold. So `wafer-run/web` serves `docs/index.html`
+  at `/docs` from a folder on the disk, and answers 404 where there is no such
+  page. A `put` where a folder is, or below an object, is `InvalidArgument`: a
+  filesystem has no place for both, where S3 has.
+- **A failure inside a storage backend answers with one sentence,** "internal
+  storage error", and its detail is in the log, as with the database and the
+  vector store. Whoever read a path or a bucket's name out of the message finds
+  it in the log line "storage internal error".
+
 - **After a clean stop the SQLite database file holds everything.** Dropping
   `SQLiteDatabaseService` or `SqliteVecService` now closes its connections
   before the drop returns, the read-only ones first. The last connection to

@@ -5,15 +5,15 @@ use std::{
 
 use chrono::Utc;
 use futures::StreamExt;
-use wafer_block::{common::ErrorCode, InputStream, OutputStream, WaferError};
+use wafer_block::{InputStream, OutputStream};
 use wafer_block_macro::wafer_async_trait;
-use wafer_core::interfaces::storage::service::*;
+use wafer_core::interfaces::storage::{handler::storage_error_to_wafer, service::*};
 
 /// Refuse a read of a file larger than [`DEFAULT_MAX_OBJECT_BYTES`].
-fn check_object_size(path: &Path, len: u64) -> Result<(), StorageError> {
+fn check_object_size(key: &str, len: u64) -> Result<(), StorageError> {
     if len > DEFAULT_MAX_OBJECT_BYTES {
         return Err(StorageError::TooLarge(format!(
-            "file {path:?} is {len} bytes, exceeds limit of {DEFAULT_MAX_OBJECT_BYTES} bytes"
+            "object {key:?} is {len} bytes, exceeds limit of {DEFAULT_MAX_OBJECT_BYTES} bytes"
         )));
     }
     Ok(())
@@ -81,6 +81,15 @@ fn is_staging(path: &Path, staging: &Path) -> bool {
 /// because a write is renamed there from the root's staging directory; a
 /// folder mounted or symlinked onto another filesystem fails every write with
 /// an error that says so.
+///
+/// A key names a file, and the parts of it before a `/` are folders. So where a
+/// folder is there is no object, and none can be put; nor can one be put below
+/// an object: `a.txt` and `a.txt/b` cannot both be stored, as they can be in S3.
+/// Such a put is the caller's mistake ([`StorageError::InvalidArgument`]).
+///
+/// A folder stays when the last object below it is deleted, and still takes the
+/// place of an object with its name. Deleting it as well could take it from a
+/// put that has just made sure it is there.
 ///
 /// On Unix every object it writes is a file with mode 0600 and every folder it
 /// creates has mode 0700: only the user the server runs as, and root, can open
@@ -201,6 +210,25 @@ impl LocalStorageService {
         Ok(normalized)
     }
 
+    /// Create the folder `path` and every missing one above it. A file in the
+    /// way of one is an object whose key the caller treats as a folder.
+    async fn create_folders(&self, path: &Path) -> Result<(), StorageError> {
+        let Err(e) = create_private_dirs_async(path).await else {
+            return Ok(());
+        };
+        // Which kind of error a file in the way gives differs by platform.
+        for above in path.ancestors().take_while(|above| *above != self.root) {
+            if tokio::fs::metadata(above).await.is_ok_and(|m| !m.is_dir()) {
+                return Err(StorageError::InvalidArgument(
+                    "a part of this key is an object, not a folder".to_string(),
+                ));
+            }
+        }
+        Err(StorageError::Internal(format!(
+            "create folder {path:?}: {e}"
+        )))
+    }
+
     fn guess_content_type(key: &str) -> String {
         wafer_core::mime::mime_for_ext(Path::new(key)).to_string()
     }
@@ -229,10 +257,13 @@ impl LocalStorageService {
     {
         use tokio::io::AsyncWriteExt;
 
+        if tokio::fs::metadata(path).await.is_ok_and(|m| m.is_dir()) {
+            return Err(StorageError::InvalidArgument(
+                "there is a folder with this key".to_string(),
+            ));
+        }
         if let Some(parent) = path.parent() {
-            create_private_dirs_async(parent)
-                .await
-                .map_err(|e| StorageError::Internal(format!("create dirs for {path:?}: {e}")))?;
+            self.create_folders(parent).await?;
         }
 
         // Re-created on every write, so a write still works after something
@@ -336,19 +367,37 @@ fn cursor_start_index(objects: &[ObjectInfo], cursor: &str) -> Result<usize, Sto
     Ok(objects.partition_point(|o| o.key <= last_key))
 }
 
-/// Map a metadata probe to the existence semantics the sync code had:
-/// missing file → `NotFound`, any other error → `Internal`.
-fn metadata_or_not_found(
-    path: &Path,
-    res: std::io::Result<std::fs::Metadata>,
-) -> Result<std::fs::Metadata, StorageError> {
-    res.map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
+/// Whether `e`, a failure to look a path up, says that nothing is there:
+/// no such name, a part of the path that is a file (`a.txt/b`), or a name the
+/// filesystem cannot hold (too long, or a character it does not allow).
+fn is_absent(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        e.kind(),
+        ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::InvalidFilename
+    )
+}
+
+/// The metadata of what is at `path`: [`StorageError::NotFound`] when nothing
+/// is ([`is_absent`]), any other failure is `Internal`.
+async fn metadata_of(path: &Path) -> Result<fs::Metadata, StorageError> {
+    tokio::fs::metadata(path).await.map_err(|e| {
+        if is_absent(&e) {
             StorageError::NotFound
         } else {
             StorageError::Internal(format!("metadata {path:?}: {e}"))
         }
     })
+}
+
+/// The metadata of the object at `path`. A folder is not an object: its key
+/// is [`StorageError::NotFound`], as in a store whose keys are only names.
+async fn object_metadata(path: &Path) -> Result<fs::Metadata, StorageError> {
+    let metadata = metadata_of(path).await?;
+    if metadata.is_dir() {
+        return Err(StorageError::NotFound);
+    }
+    Ok(metadata)
 }
 
 /// Monotonic per-process counter making temp-file names unique even when two
@@ -463,10 +512,10 @@ impl StorageService for LocalStorageService {
 
     async fn get(&self, folder: &str, key: &str) -> Result<(Vec<u8>, ObjectInfo), StorageError> {
         let path = self.validate_path(&self.object_path(folder, key))?;
-        let metadata = metadata_or_not_found(&path, tokio::fs::metadata(&path).await)?;
+        let metadata = object_metadata(&path).await?;
 
         // Refuse a file past the shared read cap rather than reading it whole.
-        check_object_size(&path, metadata.len())?;
+        check_object_size(key, metadata.len())?;
 
         let data = tokio::fs::read(&path)
             .await
@@ -505,20 +554,25 @@ impl StorageService for LocalStorageService {
 
         // Open first, then stat *that* handle — one snapshot backs both the
         // advertised size and the streamed bytes.
-        let file = tokio::fs::File::open(&path).await.map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                StorageError::NotFound
-            } else {
-                StorageError::Internal(format!("open {path:?}: {e}"))
+        let file = match tokio::fs::File::open(&path).await {
+            Ok(file) => file,
+            Err(e) => {
+                // Nothing there, or a folder, which Windows does not open.
+                object_metadata(&path).await?;
+                return Err(StorageError::Internal(format!("open {path:?}: {e}")));
             }
-        })?;
+        };
         let metadata = file
             .metadata()
             .await
             .map_err(|e| StorageError::Internal(format!("metadata {path:?}: {e}")))?;
+        // Unix opens a folder like a file.
+        if metadata.is_dir() {
+            return Err(StorageError::NotFound);
+        }
 
         // Same guard as `get`: refuse absurdly large files up front.
-        check_object_size(&path, metadata.len())?;
+        check_object_size(key, metadata.len())?;
 
         let last_modified = metadata
             .modified()
@@ -554,10 +608,9 @@ impl StorageService for LocalStorageService {
                     }
                     Err(e) => {
                         let _ = sink
-                            .error(WaferError::new(
-                                ErrorCode::Internal,
-                                format!("read {path:?}: {e}"),
-                            ))
+                            .error(storage_error_to_wafer(StorageError::Internal(format!(
+                                "read {path:?}: {e}"
+                            ))))
                             .await;
                         return;
                     }
@@ -571,7 +624,7 @@ impl StorageService for LocalStorageService {
 
     async fn delete(&self, folder: &str, key: &str) -> Result<(), StorageError> {
         let path = self.validate_path(&self.object_path(folder, key))?;
-        metadata_or_not_found(&path, tokio::fs::metadata(&path).await)?;
+        object_metadata(&path).await?;
         tokio::fs::remove_file(&path)
             .await
             .map_err(|e| StorageError::Internal(format!("delete {path:?}: {e}")))
@@ -597,7 +650,7 @@ impl StorageService for LocalStorageService {
         let cursor = opts.cursor.clone();
 
         tokio::task::spawn_blocking(move || {
-            if !dir.exists() {
+            if !dir.is_dir() {
                 return Ok(ObjectList::default());
             }
 
@@ -647,15 +700,14 @@ impl StorageService for LocalStorageService {
 
     async fn create_folder(&self, name: &str, _public: bool) -> Result<(), StorageError> {
         let path = self.validate_path(&self.folder_path(name))?;
-        create_private_dirs_async(&path)
-            .await
-            .map_err(|e| StorageError::Internal(format!("create folder {path:?}: {e}")))?;
-        Ok(())
+        self.create_folders(&path).await
     }
 
     async fn delete_folder(&self, name: &str) -> Result<(), StorageError> {
         let path = self.validate_path(&self.folder_path(name))?;
-        metadata_or_not_found(&path, tokio::fs::metadata(&path).await)?;
+        if !metadata_of(&path).await?.is_dir() {
+            return Err(StorageError::NotFound);
+        }
         tokio::fs::remove_dir_all(&path)
             .await
             .map_err(|e| StorageError::Internal(format!("delete folder {path:?}: {e}")))
@@ -753,6 +805,8 @@ impl LocalStorageService {
 
 #[cfg(test)]
 mod tests {
+    use wafer_block::{common::ErrorCode, WaferError};
+
     use super::*;
 
     #[test]
@@ -1610,6 +1664,85 @@ mod tests {
     // (their clock readings can be equal), the pid and time separate
     // processes, and `create_dir` fails rather than share a directory that
     // already exists.
+    /// A storage with the object `f/docs/page.html`, so `docs` is a folder.
+    async fn with_a_folder(tmp: &Path) -> LocalStorageService {
+        let svc = LocalStorageService::new(tmp).expect("create svc");
+        svc.put("f", "docs/page.html", b"page", "text/html")
+            .await
+            .expect("put");
+        svc
+    }
+
+    /// Whether `svc` still has the object of [`with_a_folder`], and no other.
+    async fn holds_only_the_page(svc: &LocalStorageService) {
+        let listing = svc.list("f", &ListOptions::default()).await.expect("list");
+        let sizes: Vec<_> = listing.objects.iter().map(|o| o.size).collect();
+        assert_eq!(sizes, [4], "{listing:?}");
+    }
+
+    /// No object has the key of a folder, one below an object, or one that is
+    /// no name on this filesystem.
+    #[tokio::test]
+    async fn a_key_that_names_no_file_is_not_found() {
+        let tmp = tempdir();
+        let svc = with_a_folder(&tmp).await;
+        let long = "n".repeat(300);
+        for key in ["docs", "docs/", "", "docs/page.html/x", "gone", &long] {
+            let got = svc.get("f", key).await;
+            assert!(matches!(got, Err(StorageError::NotFound)), "{key}: {got:?}");
+            let got = svc.get_streaming("f", key).await.map(|(_, info)| info);
+            assert!(matches!(got, Err(StorageError::NotFound)), "{key}: {got:?}");
+            let got = svc.delete("f", key).await;
+            assert!(matches!(got, Err(StorageError::NotFound)), "{key}: {got:?}");
+        }
+        holds_only_the_page(&svc).await;
+    }
+
+    /// An object where a folder is, or below an object, has no place on a
+    /// filesystem. The caller is told, and what is stored stays.
+    #[tokio::test]
+    async fn an_object_cannot_take_the_place_of_a_folder_or_go_below_an_object() {
+        let tmp = tempdir();
+        let svc = with_a_folder(&tmp).await;
+        for key in ["docs", "docs/page.html/x", "docs/page.html/x/y"] {
+            let put = svc.put("f", key, b"other", "text/plain").await;
+            assert!(
+                matches!(put, Err(StorageError::InvalidArgument(_))),
+                "{key}: {put:?}"
+            );
+            let data = InputStream::from_bytes(b"other".to_vec());
+            let put = svc.put_streaming("f", key, data, "text/plain").await;
+            assert!(
+                matches!(put, Err(StorageError::InvalidArgument(_))),
+                "{key}: {put:?}"
+            );
+        }
+        holds_only_the_page(&svc).await;
+    }
+
+    /// The folder operations on the key of an object: there is no such folder,
+    /// and none can be created there.
+    #[tokio::test]
+    async fn an_object_is_not_a_folder() {
+        let tmp = tempdir();
+        let svc = with_a_folder(&tmp).await;
+        for name in ["f/docs/page.html", "f/docs/page.html/x"] {
+            let listing = svc.list(name, &ListOptions::default()).await;
+            assert!(listing.expect("list").objects.is_empty(), "{name}");
+            let deleted = svc.delete_folder(name).await;
+            assert!(
+                matches!(deleted, Err(StorageError::NotFound)),
+                "{name}: {deleted:?}"
+            );
+            let created = svc.create_folder(name, false).await;
+            assert!(
+                matches!(created, Err(StorageError::InvalidArgument(_))),
+                "{name}: {created:?}"
+            );
+        }
+        holds_only_the_page(&svc).await;
+    }
+
     fn tempdir() -> PathBuf {
         let base = std::env::temp_dir();
         let nonce = std::time::SystemTime::now()

@@ -19,7 +19,15 @@ use crate::interfaces::handler_util::{
 
 // --- Helpers ---
 
-fn storage_error_to_wafer(e: StorageError) -> WaferError {
+/// The answer to a caller of a failed storage operation.
+///
+/// A backend's own failure can name paths, hosts and buckets, and a block that
+/// answers a request passes the text on, so it is logged and the caller gets
+/// one fixed sentence. Every other text is about the caller's own request.
+///
+/// Public for a backend that fails in the middle of a stream, whose error does
+/// not come back through [`handle_message`].
+pub fn storage_error_to_wafer(e: StorageError) -> WaferError {
     match e {
         StorageError::NotFound => WaferError::new(ErrorCode::NotFound, "object not found"),
         StorageError::TooLarge(msg) => WaferError::new(ErrorCode::ResourceExhausted, msg),
@@ -27,9 +35,14 @@ fn storage_error_to_wafer(e: StorageError) -> WaferError {
         // The body's own error, so the transport that produced it (e.g. an
         // HTTP listener's size cap or read deadline) is what the caller sees.
         StorageError::Body(err) => err,
-        StorageError::Internal(msg) => WaferError::new(ErrorCode::Internal, msg),
-        StorageError::Other(err) => WaferError::new(ErrorCode::Internal, err.to_string()),
+        StorageError::Internal(msg) => internal(&msg),
+        StorageError::Other(err) => internal(&err.to_string()),
     }
+}
+
+fn internal(detail: &str) -> WaferError {
+    tracing::error!(error = %detail, "storage internal error");
+    WaferError::new(ErrorCode::Internal, "internal storage error")
 }
 
 /// Convert the runtime `ObjectInfo` (declared on the service trait) into the
@@ -494,6 +507,22 @@ mod tests {
         let err = storage_error_to_wafer(StorageError::TooLarge("over".into()));
         assert_eq!(err.code, ErrorCode::ResourceExhausted);
         assert_eq!(err.message, "over");
+    }
+
+    /// What failed inside the backend is for the log, not for the caller.
+    #[test]
+    fn a_backend_failure_answers_with_a_fixed_sentence() {
+        const DETAIL: &str = "read /srv/app/data/storage/x: denied";
+        for error in [
+            StorageError::Internal(DETAIL.into()),
+            StorageError::Other(DETAIL.into()),
+        ] {
+            let err = storage_error_to_wafer(error);
+            assert_eq!(
+                err,
+                WaferError::new(ErrorCode::Internal, "internal storage error")
+            );
+        }
     }
 
     /// A malformed request is the caller's fault, not a server fault.

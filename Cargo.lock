@@ -6550,6 +6550,7 @@ dependencies = [
  "wafer-block-http-listener",
  "wafer-block-inspector",
  "wafer-block-ip-rate-limit",
+ "wafer-block-local-storage",
  "wafer-block-macro",
  "wafer-block-monitoring",
  "wafer-block-postgres",

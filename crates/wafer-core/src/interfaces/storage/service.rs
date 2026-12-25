@@ -20,7 +20,8 @@ pub enum StorageError {
     #[error("object too large: {0}")]
     TooLarge(String),
     /// The request is malformed: a folder or key that escapes the backend's
-    /// root, an invalid list cursor. The caller's fault, not the backend's.
+    /// root, an invalid list cursor, a key the backend has no place for. The
+    /// caller's fault, not the backend's.
     #[error("invalid storage request: {0}")]
     InvalidArgument(String),
     /// The object body stream of a [`StorageService::put_streaming`] ended

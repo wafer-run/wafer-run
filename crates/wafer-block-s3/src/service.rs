@@ -9,7 +9,7 @@ use aws_sdk_s3::Client;
 use chrono::{DateTime, Utc};
 use wafer_block::{common::ErrorCode, OutputStream, WaferError};
 use wafer_block_macro::wafer_async_trait;
-use wafer_core::interfaces::storage::service::*;
+use wafer_core::interfaces::storage::{handler::storage_error_to_wafer, service::*};
 
 /// S3 implementation of StorageService.
 ///
@@ -488,10 +488,9 @@ impl StorageService for S3StorageService {
                     }
                     Some(Err(e)) => {
                         let _ = sink
-                            .error(WaferError::new(
-                                ErrorCode::Internal,
-                                format!("S3 read body {s3_key}: {e}"),
-                            ))
+                            .error(storage_error_to_wafer(StorageError::Internal(format!(
+                                "S3 read body {s3_key}: {e}"
+                            ))))
                             .await;
                         return;
                     }
