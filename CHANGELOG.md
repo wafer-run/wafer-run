@@ -7,10 +7,12 @@
 - **`wafer-run/security-headers` sends `Strict-Transport-Security:
   max-age=31536000`,** without `includeSubDomains; preload`. The header is
   about the host that answers and leaves the domain's other hosts to whoever
-  runs them. A response that sends its own value with either word still gets
-  it, for the executor adds the two values up (the stricter of each part).
-  A browser that has seen the old value forgets the subdomains at its next
-  visit over HTTPS.
+  runs them. A browser that has seen the old value forgets the subdomains at
+  its next visit over HTTPS. Who has to act: a site on the browsers' preload
+  list, or one that wants its subdomains covered, sends its own value, from
+  the block that responds or from the web server in front. A response's own
+  `includeSubDomains` is kept, and `preload` beside it; `preload` alone is
+  dropped, because the list asks for both.
 
 - **On SQLite and Cloudflare D1 long lists and long text filters fit D1's
   limits:** 100 bound values in a statement and 50 bytes in a `LIKE` or
@@ -3323,8 +3325,9 @@
   shut down and dropped the `-wal` and `-shm` files are gone, and a copy of
   the one file is complete. A read that is still running at the drop is
   interrupted. The writes already queued get five seconds; one still running
-  after that is interrupted and rolled back, and the rest do not run. A process that is killed leaves both files, as before, and the next
-  start reads them.
+  after that is interrupted and rolled back, and the rest do not run. A
+  process that is killed leaves both files, as before, and the next start
+  reads them.
 
 - On Windows with the GNU toolchain a program has the blocks of the crates it
   links (`register_static_block!`, `#[wafer_block]`), as on every other native

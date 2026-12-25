@@ -43,10 +43,13 @@ pub(crate) const WORKER_GONE: &str = "sqlite connection worker thread has termin
 ///
 /// Nobody waits for these jobs any more, but a write a caller handed over is
 /// worth finishing. The time is that of the connection's busy timeout, so a
-/// write that waits for another process's lock still gets its whole wait. It
-/// is half the ten seconds the HTTP listener gives open requests before the
-/// runtime is dropped, so a stop stays a matter of seconds, well within the
-/// 90 that systemd allows.
+/// write that waits for another process's lock still gets its whole wait.
+///
+/// It adds to the ten seconds that the HTTP listener by default gives open
+/// requests before the runtime is dropped, and the database and the vector
+/// service each have one. So a stop where everything is busy to the end takes
+/// 10 + 5 + 5 seconds. systemd allows 90 before it kills a process, Docker
+/// only 10: there the limit has to be raised, or the listener's time lowered.
 pub(crate) const WRITE_GRACE: Duration = Duration::from_secs(5);
 
 /// [`WRITE_GRACE`] for a connection that only reads: a read whose caller is
@@ -178,7 +181,12 @@ impl ConnWorker {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::{
+        sync::{Arc, OnceLock},
+        time::Duration,
+    };
+
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
 
     use super::*;
 
@@ -336,21 +344,50 @@ mod tests {
         assert!(res.is_err(), "later jobs on a dead worker must error");
     }
 
-    /// Dropping the handle after enqueueing still answers the queued job —
-    /// the worker drains the channel before exiting (no lost work).
-    #[tokio::test]
-    async fn drop_after_enqueue_still_answers_queued_job() {
-        let worker = Arc::new(mem_worker());
-        let pending = {
-            let w = Arc::clone(&worker);
-            tokio::spawn(async move { w.run(|_conn| 42_i32).await })
-        };
-        drop(worker);
-        let out = tokio::time::timeout(TEST_TIMEOUT, pending)
-            .await
-            .expect("must not hang")
-            .expect("task join");
-        assert_eq!(out, Ok(42));
+    /// Dropping the worker still answers the jobs that are queued: it drains
+    /// the channel before it exits (no lost work). The first job holds the
+    /// others in the queue until the drop has begun, which closes the channel.
+    #[test]
+    fn drop_after_enqueue_still_answers_queued_jobs() {
+        let worker = mem_worker();
+        let channel = worker.tx.as_ref().expect("not dropped").downgrade();
+        enqueue(&worker, move |_conn| {
+            while channel.upgrade().is_some() {
+                std::thread::yield_now();
+            }
+        });
+        let (answer, answers) = std::sync::mpsc::channel();
+        for i in 0..3 {
+            let answer = answer.clone();
+            enqueue(&worker, move |_conn| answer.send(i).expect("a listener"));
+        }
+        drop(answer);
+        time_to_drop(worker);
+        assert_eq!(answers.iter().collect::<Vec<i32>>(), [0, 1, 2]);
+    }
+
+    /// Nothing can interrupt the connection any more when the worker runs its
+    /// last statement, the one that makes SQLite forget earlier interrupts:
+    /// one that came later would stop SQLite's work at close.
+    #[test]
+    fn the_interrupt_handle_is_gone_before_the_last_statement() {
+        static ENDING: OnceLock<Arc<Ending>> = OnceLock::new();
+        static HANDLE_GONE: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+
+        let worker = mem_worker();
+        assert!(ENDING.set(Arc::clone(&worker.ending)).is_ok());
+        enqueue(&worker, |conn| {
+            conn.trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(|_event: TraceEvent<'_>| {
+                    let ending = ENDING.get().expect("set above");
+                    HANDLE_GONE.lock().push(ending.interrupt.lock().is_none());
+                }),
+            )
+            .expect("trace the connection");
+        });
+        time_to_drop(worker);
+        assert_eq!(*HANDLE_GONE.lock(), [true]);
     }
 
     /// Concurrent callers all get their own results back (reply routing).
