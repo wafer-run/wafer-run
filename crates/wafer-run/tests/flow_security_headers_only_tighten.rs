@@ -58,12 +58,14 @@ const LOOSER: &[(&str, &str)] = &[
 ];
 
 /// Stricter than the block's: a download served sandboxed, never sending a
-/// referrer, pinning HTTPS for longer (without restating the block's
-/// `includeSubDomains; preload`).
+/// referrer, pinning HTTPS for longer and for the subdomains too.
 const STRICTER: &[(&str, &str)] = &[
     ("Content-Security-Policy", "default-src 'none'; sandbox"),
     ("Referrer-Policy", "no-referrer"),
-    ("Strict-Transport-Security", "max-age=63072000"),
+    (
+        "Strict-Transport-Security",
+        "max-age=63072000; includeSubDomains",
+    ),
 ];
 
 async fn start(flows: &[serde_json::Value]) -> Arc<Wafer> {
@@ -190,7 +192,7 @@ async fn a_responder_can_tighten_the_middlewares_security_headers() {
     assert_eq!(header(&parts, "Referrer-Policy"), "no-referrer");
     assert_eq!(
         header(&parts, "Strict-Transport-Security"),
-        "max-age=63072000; includeSubDomains; preload"
+        "max-age=63072000; includeSubDomains"
     );
     assert_eq!(
         header(&parts, "Content-Security-Policy"),

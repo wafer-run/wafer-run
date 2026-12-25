@@ -18,7 +18,7 @@ use wafer_core::{
 };
 use wafer_sql_utils::{ddl, introspect, Backend};
 
-use crate::worker::{ConnWorker, WORKER_GONE};
+use crate::worker::{ConnWorker, READ_GRACE, WORKER_GONE, WRITE_GRACE};
 
 /// Read-only workers opened alongside the write connection for file-backed
 /// databases. WAL journaling allows readers to run concurrently with the
@@ -36,9 +36,18 @@ const READ_WORKERS: usize = 2;
 /// worker connections that serve the fetch/scalar paths. Async callers only
 /// await channel sends and replies — SQLite I/O never runs on an executor
 /// thread (PERF-02).
+///
+/// Dropping the service closes its connections before the drop returns. A read
+/// still running then is interrupted; the writes already queued get
+/// [`WRITE_GRACE`], and one still running after that is rolled back. When no
+/// other connection has the file open, the file then holds everything, and its
+/// `-wal` and `-shm` files are gone.
 pub struct SQLiteDatabaseService {
-    write: ConnWorker,
+    // Fields are dropped in this order. The write connection closes last:
+    // SQLite writes the log back into the file when the last connection
+    // closes, and a read-only one cannot.
     readers: Vec<ConnWorker>,
+    write: ConnWorker,
     next_reader: AtomicUsize,
     /// Memoized table-exists / column-list facts (see [`SchemaCache`]).
     /// Invalidated on every schema mutation this service performs.
@@ -152,7 +161,7 @@ impl SQLiteDatabaseService {
     pub(crate) fn new(db: Connection) -> Self {
         apply_pragmas(&db);
         Self {
-            write: ConnWorker::spawn(db, "sqlite-write"),
+            write: ConnWorker::spawn(db, "sqlite-write", WRITE_GRACE),
             readers: Vec::new(),
             next_reader: AtomicUsize::new(0),
             schema_cache: SchemaCache::new(),
@@ -206,7 +215,11 @@ impl SQLiteDatabaseService {
                     if let Err(e) = rconn.execute_batch("PRAGMA busy_timeout=5000;") {
                         tracing::warn!(error = %e, "failed to set reader busy_timeout");
                     }
-                    readers.push(ConnWorker::spawn(rconn, &format!("sqlite-read-{i}")));
+                    readers.push(ConnWorker::spawn(
+                        rconn,
+                        &format!("sqlite-read-{i}"),
+                        READ_GRACE,
+                    ));
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "failed to open read-only sqlite reader; reads fall back to the write worker");
@@ -216,7 +229,7 @@ impl SQLiteDatabaseService {
         }
 
         Ok(Self {
-            write: ConnWorker::spawn(conn, "sqlite-write"),
+            write: ConnWorker::spawn(conn, "sqlite-write", WRITE_GRACE),
             readers,
             next_reader: AtomicUsize::new(0),
             schema_cache: SchemaCache::new(),
@@ -2239,7 +2252,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn reads_proceed_while_write_worker_is_stalled() {
         let path = tempdb_path("stall");
-        let svc = SQLiteDatabaseService::open(path.to_str().unwrap()).unwrap();
+        let svc = std::sync::Arc::new(SQLiteDatabaseService::open(path.to_str().unwrap()).unwrap());
         assert!(
             !svc.readers.is_empty(),
             "file-backed service must open reader workers"
@@ -2248,9 +2261,9 @@ mod tests {
 
         let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
         let stalled = {
-            let write = svc.write.clone();
+            let svc = std::sync::Arc::clone(&svc);
             tokio::spawn(async move {
-                write
+                svc.write
                     .run(move |_conn| {
                         let _ = gate_rx.recv();
                     })
@@ -2260,7 +2273,7 @@ mod tests {
 
         let got = tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            DatabaseService::get(&svc, "rows", "a"),
+            DatabaseService::get(&*svc, "rows", "a"),
         )
         .await
         .expect("read must not queue behind the stalled write worker")

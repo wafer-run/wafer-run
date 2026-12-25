@@ -19,7 +19,7 @@ use wafer_sql_utils::vector::{
 
 use crate::{
     ensure_vec_loaded,
-    worker::{ConnWorker, WORKER_GONE},
+    worker::{ConnWorker, WORKER_GONE, WRITE_GRACE},
 };
 
 /// A failed SQLite call as a [`VectorError`]: a busy or locked database
@@ -71,7 +71,7 @@ impl SqliteVecService {
             metadata_filter_fn,
         )?;
         Ok(Self {
-            worker: ConnWorker::spawn(db, "sqlite-vec"),
+            worker: ConnWorker::spawn(db, "sqlite-vec", WRITE_GRACE),
         })
     }
 
