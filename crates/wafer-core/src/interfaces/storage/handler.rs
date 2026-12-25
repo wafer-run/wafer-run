@@ -23,7 +23,10 @@ use crate::interfaces::handler_util::{
 ///
 /// A backend's own failure can name paths, hosts and buckets, and a block that
 /// answers a request passes the text on, so it is logged and the caller gets
-/// one fixed sentence. Every other text is about the caller's own request.
+/// one fixed sentence. There is a second one for a store that is full, because
+/// whoever reads the answer can do something about that. It has the code
+/// `Internal` too: `ResourceExhausted` is a limit on the caller, and is answered
+/// with 429. Every other text is about the caller's own request.
 ///
 /// Public for a backend that fails in the middle of a stream, whose error does
 /// not come back through [`handle_message`].
@@ -35,6 +38,10 @@ pub fn storage_error_to_wafer(e: StorageError) -> WaferError {
         // The body's own error, so the transport that produced it (e.g. an
         // HTTP listener's size cap or read deadline) is what the caller sees.
         StorageError::Body(err) => err,
+        StorageError::Full(msg) => {
+            tracing::error!(error = %msg, "storage full");
+            WaferError::new(ErrorCode::Internal, "the storage is full")
+        }
         StorageError::Internal(msg) => internal(&msg),
         StorageError::Other(err) => internal(&err.to_string()),
     }
@@ -498,7 +505,41 @@ pub async fn handle_put_streaming(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use tracing::{
+        field::{Field, Visit},
+        span, Event, Metadata, Subscriber,
+    };
+
     use super::*;
+
+    /// Keeps the fields of every event it receives, as `name=value` lines.
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<String>>);
+
+    impl Visit for Log {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            let line = format!("{}={value:?}\n", field.name());
+            self.0.lock().expect("log").push_str(&line);
+        }
+    }
+
+    impl Subscriber for Log {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            *metadata.level() == tracing::Level::ERROR
+        }
+        fn new_span(&self, _span: &span::Attributes<'_>) -> span::Id {
+            span::Id::from_u64(1)
+        }
+        fn record(&self, _span: &span::Id, _values: &span::Record<'_>) {}
+        fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
+        fn event(&self, event: &Event<'_>) {
+            event.record(&mut self.clone());
+        }
+        fn enter(&self, _span: &span::Id) {}
+        fn exit(&self, _span: &span::Id) {}
+    }
 
     /// A read over a backend's size cap is the caller's resource limit, not a
     /// server fault.
@@ -509,18 +550,35 @@ mod tests {
         assert_eq!(err.message, "over");
     }
 
-    /// What failed inside the backend is for the log, not for the caller.
+    /// What failed inside the backend is for the log, not for the caller, who
+    /// is told when the store is full.
     #[test]
     fn a_backend_failure_answers_with_a_fixed_sentence() {
         const DETAIL: &str = "read /srv/app/data/storage/x: denied";
-        for error in [
-            StorageError::Internal(DETAIL.into()),
-            StorageError::Other(DETAIL.into()),
+        for (error, sentence, logged) in [
+            (
+                StorageError::Internal(DETAIL.into()),
+                "internal storage error",
+                "storage internal error",
+            ),
+            (
+                StorageError::Other(DETAIL.into()),
+                "internal storage error",
+                "storage internal error",
+            ),
+            (
+                StorageError::Full(DETAIL.into()),
+                "the storage is full",
+                "storage full",
+            ),
         ] {
-            let err = storage_error_to_wafer(error);
+            let log = Log::default();
+            let err =
+                tracing::subscriber::with_default(log.clone(), || storage_error_to_wafer(error));
+            assert_eq!(err, WaferError::new(ErrorCode::Internal, sentence));
             assert_eq!(
-                err,
-                WaferError::new(ErrorCode::Internal, "internal storage error")
+                *log.0.lock().expect("log"),
+                format!("message={logged}\nerror={DETAIL}\n")
             );
         }
     }

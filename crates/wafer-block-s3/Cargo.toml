@@ -34,6 +34,11 @@ path = "src/lib.rs"
 [dev-dependencies]
 aws-sdk-s3 = { workspace = true, features = ["test-util"] }
 aws-smithy-mocks = "0.3.0"
+# A response with a status, and a body that fails midway.
+aws-smithy-runtime-api = "1"
+aws-smithy-types = { version = "1", features = ["http-body-1-x"] }
+http-body = "1"
+http-body-util = "0.1"
 futures = { workspace = true }
 # The block's own tests (`src/block.rs`) need it compiled.
 wafer-block-s3 = { path = ".", features = ["block"] }
