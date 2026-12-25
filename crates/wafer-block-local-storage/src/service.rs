@@ -1656,14 +1656,6 @@ mod tests {
         format!("{:o}", metadata.permissions().mode() & 0o777)
     }
 
-    /// Tests of this process that have taken a tempdir.
-    static TEMPDIR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-    // Minimal tempdir helper to avoid pulling in a new dev-dep just for this.
-    // Unique per test: the counter separates tests running in parallel
-    // (their clock readings can be equal), the pid and time separate
-    // processes, and `create_dir` fails rather than share a directory that
-    // already exists.
     /// A storage with the object `f/docs/page.html`, so `docs` is a folder.
     async fn with_a_folder(tmp: &Path) -> LocalStorageService {
         let svc = LocalStorageService::new(tmp).expect("create svc");
@@ -1743,6 +1735,14 @@ mod tests {
         holds_only_the_page(&svc).await;
     }
 
+    /// Tests of this process that have taken a tempdir.
+    static TEMPDIR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    // Minimal tempdir helper to avoid pulling in a new dev-dep just for this.
+    // Unique per test: the counter separates tests running in parallel
+    // (their clock readings can be equal), the pid and time separate
+    // processes, and `create_dir` fails rather than share a directory that
+    // already exists.
     fn tempdir() -> PathBuf {
         let base = std::env::temp_dir();
         let nonce = std::time::SystemTime::now()
