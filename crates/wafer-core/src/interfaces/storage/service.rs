@@ -20,7 +20,8 @@ pub enum StorageError {
     #[error("object too large: {0}")]
     TooLarge(String),
     /// The request is malformed: a folder or key that escapes the backend's
-    /// root, an invalid list cursor. The caller's fault, not the backend's.
+    /// root, an invalid list cursor, a key the backend has no place for. The
+    /// caller's fault, not the backend's.
     #[error("invalid storage request: {0}")]
     InvalidArgument(String),
     /// The object body stream of a [`StorageService::put_streaming`] ended
@@ -28,6 +29,12 @@ pub enum StorageError {
     /// Nothing was stored at the key.
     #[error("object body failed: {0}")]
     Body(WaferError),
+    /// The backend has no room for what was sent: the disk is full, or a quota
+    /// on it is used up. Nothing was stored. The text is the backend's own; the
+    /// caller is told only that the storage is full, which somebody has to act
+    /// on.
+    #[error("the storage is full: {0}")]
+    Full(String),
     /// Backend-internal failure.
     #[error("storage error: {0}")]
     Internal(String),

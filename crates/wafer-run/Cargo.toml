@@ -129,6 +129,8 @@ wafer-block-http-listener = { path = "../wafer-block-http-listener" }
 # depend on wafer-run).
 wafer-core = { workspace = true }
 wafer-block-sqlite = { path = "../wafer-block-sqlite" }
+# Pages out of a folder on the disk (tests/web_over_local_storage.rs).
+wafer-block-local-storage = { path = "../wafer-block-local-storage" }
 async-trait = { workspace = true }
 serde_json = { workspace = true }
 serial_test = "3"

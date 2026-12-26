@@ -5,11 +5,14 @@
 //! for MinIO compatibility. Objects are namespaced as `{prefix}/{folder}/{key}` and
 //! folders are materialized as zero-length marker objects ending in `/`.
 
-use aws_sdk_s3::Client;
+use aws_sdk_s3::{
+    error::{ProvideErrorMetadata, SdkError},
+    Client,
+};
 use chrono::{DateTime, Utc};
 use wafer_block::{common::ErrorCode, OutputStream, WaferError};
 use wafer_block_macro::wafer_async_trait;
-use wafer_core::interfaces::storage::service::*;
+use wafer_core::interfaces::storage::{handler::storage_error_to_wafer, service::*};
 
 /// S3 implementation of StorageService.
 ///
@@ -74,16 +77,13 @@ impl S3StorageService {
 
     /// Refuse an object whose advertised `Content-Length` is over the read
     /// cap. A missing or negative length passes; the caller bounds the body
-    /// by its running total instead.
-    fn check_advertised_length(
-        &self,
-        s3_key: &str,
-        content_length: i64,
-    ) -> Result<(), StorageError> {
+    /// by its running total instead. The text goes to the caller, so it names
+    /// the caller's `key`, without the prefix it is stored under.
+    fn check_advertised_length(&self, key: &str, content_length: i64) -> Result<(), StorageError> {
         match u64::try_from(content_length) {
             Ok(advertised) if advertised > self.max_object_bytes => {
                 Err(StorageError::TooLarge(format!(
-                    "S3 object {s3_key} is {advertised} bytes, exceeds limit of {} bytes",
+                    "object {key:?} is {advertised} bytes, exceeds limit of {} bytes",
                     self.max_object_bytes
                 )))
             }
@@ -259,6 +259,28 @@ impl S3StorageService {
     }
 }
 
+/// The error of a write of `s3_key` that S3 refused: [`StorageError::Full`]
+/// when the store has no room for it, any other failure is `Internal`.
+///
+/// AWS S3 and R2 have no such answer. MinIO has one for a full disk and one for
+/// a bucket's quota, Ceph has one for its quotas; the status 507 says the same
+/// for any other store.
+fn put_error<E>(doing: &str, s3_key: &str, e: &SdkError<E>) -> StorageError
+where
+    E: ProvideErrorMetadata + std::error::Error + 'static,
+{
+    let detail = format!("S3 {doing} {s3_key}: {e}: {:?}", e.meta());
+    let full = matches!(
+        e.code(),
+        Some("XMinioStorageFull" | "XMinioAdminBucketQuotaExceeded" | "QuotaExceeded")
+    ) || e.raw_response().is_some_and(|r| r.status().as_u16() == 507);
+    if full {
+        StorageError::Full(detail)
+    } else {
+        StorageError::Internal(detail)
+    }
+}
+
 /// The S3 `ListObjectsV2` per-page key maximum (also the `DeleteObjects`
 /// per-request key limit).
 const MAX_KEYS_PER_PAGE: usize = 1000;
@@ -334,7 +356,7 @@ impl StorageService for S3StorageService {
             .content_type(content_type)
             .send()
             .await
-            .map_err(|e| StorageError::Internal(format!("S3 PutObject {s3_key}: {e}")))?;
+            .map_err(|e| put_error("PutObject", &s3_key, &e))?;
         Ok(())
     }
 
@@ -367,7 +389,7 @@ impl StorageService for S3StorageService {
             .to_string();
 
         let content_length = resp.content_length().unwrap_or(0);
-        self.check_advertised_length(&s3_key, content_length)?;
+        self.check_advertised_length(key, content_length)?;
 
         let last_modified = resp
             .last_modified()
@@ -383,7 +405,7 @@ impl StorageService for S3StorageService {
         {
             if (body.len() + chunk.len()) as u64 > self.max_object_bytes {
                 return Err(StorageError::TooLarge(format!(
-                    "S3 object {s3_key} exceeds limit of {} bytes",
+                    "object {key:?} exceeds limit of {} bytes",
                     self.max_object_bytes
                 )));
             }
@@ -446,7 +468,7 @@ impl StorageService for S3StorageService {
 
         // A negative/unknown length passes this guard; the running total
         // below still bounds it.
-        self.check_advertised_length(&s3_key, content_length)?;
+        self.check_advertised_length(key, content_length)?;
         let max_object_bytes = self.max_object_bytes;
 
         let info = ObjectInfo {
@@ -457,6 +479,7 @@ impl StorageService for S3StorageService {
         };
 
         let mut body = resp.body;
+        let key = key.to_string();
         let stream = OutputStream::from_producer(move |sink, cancel| async move {
             let mut received: u64 = 0;
             loop {
@@ -475,7 +498,7 @@ impl StorageService for S3StorageService {
                                 .error(WaferError::new(
                                     ErrorCode::ResourceExhausted,
                                     format!(
-                                        "S3 object {s3_key} exceeds limit of {max_object_bytes} bytes"
+                                        "object {key:?} exceeds limit of {max_object_bytes} bytes"
                                     ),
                                 ))
                                 .await;
@@ -488,10 +511,9 @@ impl StorageService for S3StorageService {
                     }
                     Some(Err(e)) => {
                         let _ = sink
-                            .error(WaferError::new(
-                                ErrorCode::Internal,
-                                format!("S3 read body {s3_key}: {e}"),
-                            ))
+                            .error(storage_error_to_wafer(StorageError::Internal(format!(
+                                "S3 read body {s3_key}: {e}"
+                            ))))
                             .await;
                         return;
                     }
@@ -648,9 +670,7 @@ impl StorageService for S3StorageService {
             .body(aws_sdk_s3::primitives::ByteStream::from(Vec::new()))
             .send()
             .await
-            .map_err(|e| {
-                StorageError::Internal(format!("S3 create folder marker {marker_key}: {e}"))
-            })?;
+            .map_err(|e| put_error("create folder marker", &marker_key, &e))?;
         Ok(())
     }
 
@@ -1192,7 +1212,7 @@ mod tests {
 
         match svc.get("folder", "huge.bin").await {
             Err(StorageError::TooLarge(msg)) => {
-                assert!(msg.contains("folder/huge.bin"), "names the object: {msg}");
+                assert!(msg.contains("huge.bin"), "names the object: {msg}");
             }
             other => panic!("expected TooLarge, got {other:?}"),
         }
@@ -1217,6 +1237,113 @@ mod tests {
             Err(StorageError::TooLarge(_)) => {}
             other => panic!("expected TooLarge, got {other:?}"),
         }
+    }
+
+    /// The text about an object over the cap goes to the caller: it names the
+    /// caller's key, not where the operator keeps it. Refused by the advertised
+    /// length and by the running total, buffered and streamed.
+    #[tokio::test]
+    async fn too_large_names_the_callers_key_only() {
+        use aws_sdk_s3::{operation::get_object::GetObjectOutput, primitives::ByteStream};
+
+        for advertised in [5, 3] {
+            let get = mock!(aws_sdk_s3::Client::get_object).then_output(move || {
+                GetObjectOutput::builder()
+                    .content_length(advertised)
+                    .body(ByteStream::from(b"hello".to_vec()))
+                    .build()
+            });
+            let client = mock_client!(aws_sdk_s3, RuleMode::MatchAny, [&get]);
+            let svc = S3StorageService::from_client(client, "the-bucket", "the-prefix")
+                .with_max_object_bytes(4);
+
+            let buffered = svc.get("folder", "obj.bin").await.expect_err("refused");
+            let streamed = match svc.get_streaming("folder", "obj.bin").await {
+                Err(e) => storage_error_to_wafer(e),
+                Ok((stream, _)) => {
+                    let ended = stream.collect_buffered().await;
+                    WaferError::from(ended.expect_err("refused"))
+                }
+            };
+            for error in [storage_error_to_wafer(buffered), streamed] {
+                assert_eq!(error.code, ErrorCode::ResourceExhausted);
+                assert!(error.message.contains("obj.bin"), "{}", error.message);
+                assert!(!error.message.contains("the-"), "{}", error.message);
+            }
+        }
+    }
+
+    /// A store with no room for an object, or a folder's marker, is full; any
+    /// other refusal is the backend's failure.
+    #[tokio::test]
+    async fn a_store_without_room_is_full() {
+        use aws_sdk_s3::{error::ErrorMetadata, operation::put_object::PutObjectError};
+
+        for (code, full) in [
+            ("XMinioStorageFull", true),
+            ("XMinioAdminBucketQuotaExceeded", true),
+            ("QuotaExceeded", true),
+            ("AccessDenied", false),
+        ] {
+            let put = mock!(aws_sdk_s3::Client::put_object).then_error(move || {
+                PutObjectError::generic(ErrorMetadata::builder().code(code).build())
+            });
+            let svc = service(mock_client!(aws_sdk_s3, RuleMode::MatchAny, [&put]));
+            for refused in [
+                svc.put("folder", "obj.bin", b"x", "text/plain").await,
+                svc.create_folder("folder", false).await,
+            ] {
+                match refused {
+                    Err(StorageError::Full(_)) => assert!(full, "{code}"),
+                    Err(StorageError::Internal(_)) => assert!(!full, "{code}"),
+                    other => panic!("{code}: {other:?}"),
+                }
+            }
+        }
+    }
+
+    /// The same by the status alone, for a store whose code is not known.
+    #[tokio::test]
+    async fn status_507_is_a_full_store() {
+        let put = mock!(aws_sdk_s3::Client::put_object).then_http_response(|| {
+            aws_smithy_runtime_api::http::Response::new(
+                507.try_into().expect("a status"),
+                aws_sdk_s3::primitives::SdkBody::empty(),
+            )
+        });
+        let svc = service(mock_client!(aws_sdk_s3, RuleMode::MatchAny, [&put]));
+        let refused = svc.put("folder", "obj.bin", b"x", "text/plain").await;
+        assert!(matches!(refused, Err(StorageError::Full(_))), "{refused:?}");
+    }
+
+    /// A body that fails after the stream has begun ends it with the fixed
+    /// sentence, after the bytes that came.
+    #[tokio::test]
+    async fn a_body_that_fails_in_the_stream_answers_with_a_fixed_sentence() {
+        use aws_sdk_s3::{
+            operation::get_object::GetObjectOutput,
+            primitives::{ByteStream, SdkBody},
+        };
+        use http_body_util::StreamBody;
+
+        let get = mock!(aws_sdk_s3::Client::get_object).then_output(|| {
+            let frames = [
+                Ok(http_body::Frame::data(b"hel".to_vec().into())),
+                Err(std::io::Error::other("reset by the-host")),
+            ];
+            let body = StreamBody::new(futures::stream::iter(frames));
+            GetObjectOutput::builder()
+                .content_length(5)
+                .body(ByteStream::new(SdkBody::from_body_1_x(body)))
+                .build()
+        });
+        let svc = service(mock_client!(aws_sdk_s3, RuleMode::MatchAny, [&get]));
+        let (stream, _) = svc.get_streaming("folder", "x").await.expect("begins");
+        let ended = stream.collect_buffered().await.expect_err("fails");
+        assert_eq!(
+            WaferError::from(ended),
+            WaferError::new(ErrorCode::Internal, "internal storage error")
+        );
     }
 
     /// An object exactly at the cap reads in full.
