@@ -30,7 +30,8 @@ pub enum StorageError {
     #[error("object body failed: {0}")]
     Body(WaferError),
     /// The backend has no room for what was sent: the disk is full, or a quota
-    /// on it is used up. Nothing was stored. The text is the backend's own; the
+    /// on it is used up. The call failed, and what was stored at the key before
+    /// may or may not still be there. The text is the backend's own; the
     /// caller is told only that the storage is full, which somebody has to act
     /// on.
     #[error("the storage is full: {0}")]
