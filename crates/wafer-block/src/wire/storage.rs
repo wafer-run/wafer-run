@@ -15,6 +15,15 @@ use serde::{
     Deserialize, Deserializer, Serialize,
 };
 
+// --- Error detail codes ---
+
+/// Detail code ([`crate::WaferError::detail_code`]) of the `Internal` answering
+/// a storage call the backend had no room for (a backend's
+/// `StorageError::Full`): the disk is full, or a quota on it is used up.
+/// Nothing was stored. It tells this apart from any other failure of the
+/// backend, so that a block can pass it on to whoever can do something about it.
+pub const STORAGE_FULL: &str = "storage.full";
+
 // --- Requests ---
 
 /// Request for `storage.put`.
