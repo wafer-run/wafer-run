@@ -3341,10 +3341,12 @@
   it in the log line "storage internal error".
 - **A storage that is full says so.** The new `StorageError::Full` is answered
   with "the storage is full", code `Internal`, with the detail in the log line
-  "storage full". Local storage gives it for a full disk or a used up quota,
-  S3 for MinIO's and Ceph's answers to that and for the status 507. A backend
-  of your own returns it to have the caller told; what it returns as `Internal`
-  is not passed on.
+  "storage full". A block tells it apart by the detail code `storage.full`
+  (`wire::storage::STORAGE_FULL`), which is also the `code` of an HTTP error
+  body. Local storage gives it for a full disk or a used up quota, S3 for
+  MinIO's and Ceph's answers to that and for the status 507. A backend of your
+  own returns it to have the caller told; what it returns as `Internal` is not
+  passed on.
 
 - **After a clean stop the SQLite database file holds everything.** Dropping
   `SQLiteDatabaseService` or `SqliteVecService` now closes its connections

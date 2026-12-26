@@ -26,7 +26,8 @@ use crate::interfaces::handler_util::{
 /// one fixed sentence. There is a second one for a store that is full, because
 /// whoever reads the answer can do something about that. It has the code
 /// `Internal` too: `ResourceExhausted` is a limit on the caller, and is answered
-/// with 429. Every other text is about the caller's own request.
+/// with 429. Its detail code [`wire::STORAGE_FULL`] tells the two apart. Every
+/// other text is about the caller's own request.
 ///
 /// Public for a backend that fails in the middle of a stream, whose error does
 /// not come back through [`handle_message`].
@@ -41,6 +42,7 @@ pub fn storage_error_to_wafer(e: StorageError) -> WaferError {
         StorageError::Full(msg) => {
             tracing::error!(error = %msg, "storage full");
             WaferError::new(ErrorCode::Internal, "the storage is full")
+                .with_detail_code(wire::STORAGE_FULL)
         }
         StorageError::Internal(msg) => internal(&msg),
         StorageError::Other(err) => internal(&err.to_string()),
@@ -555,27 +557,35 @@ mod tests {
     #[test]
     fn a_backend_failure_answers_with_a_fixed_sentence() {
         const DETAIL: &str = "read /srv/app/data/storage/x: denied";
-        for (error, sentence, logged) in [
+        for (error, sentence, detail_code, logged) in [
             (
                 StorageError::Internal(DETAIL.into()),
                 "internal storage error",
+                None,
                 "storage internal error",
             ),
             (
                 StorageError::Other(DETAIL.into()),
                 "internal storage error",
+                None,
                 "storage internal error",
             ),
             (
                 StorageError::Full(DETAIL.into()),
                 "the storage is full",
+                Some("storage.full"),
                 "storage full",
             ),
         ] {
             let log = Log::default();
             let err =
                 tracing::subscriber::with_default(log.clone(), || storage_error_to_wafer(error));
-            assert_eq!(err, WaferError::new(ErrorCode::Internal, sentence));
+            assert_eq!(
+                err,
+                WaferError::new(ErrorCode::Internal, sentence)
+                    .with_optional_detail_code(detail_code)
+            );
+            assert_eq!(err.detail_code(), detail_code);
             assert_eq!(
                 *log.0.lock().expect("log"),
                 format!("message={logged}\nerror={DETAIL}\n")
