@@ -6401,6 +6401,8 @@ dependencies = [
  "async-trait",
  "chrono",
  "percent-encoding",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
  "wafer-block",

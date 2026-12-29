@@ -2595,8 +2595,22 @@
   float — with `SqlBuildError::InvalidDefault`, which the database handler
   returns as `InvalidArgument`.
 
+### Changed
+
+- `wafer-run/web` in SPA mode shows the index file at `/` also when the name of
+  `web_index`, or of a folder in it, begins with a dot (`.index.html`,
+  `.app/index.html`). Every other address that names no file showed it before;
+  `/` was a 404. Without SPA mode `/` still is.
+- `web_index` loses a slash at its end, as it did one at its start, and one that
+  is nothing but slashes is `index.html`, as an empty one is.
+
 ### Added
 
+- `wafer_block_web::file_names(path, index_file)`: the files a request path can
+  mean, in the order `wafer-run/web` looks for them, or `None` when it names no
+  file. A program that serves or previews the same pages another way asks it
+  and finds the same file. `crates/wafer-block-web/tests/live_page_names.json`
+  holds the rule as a table.
 - `interfaces::database::conformance::run_conformance_with` and
   `DeclaredDifferences`: the shared database suite for a backend that differs
   because of what it is reached through. Two do. Cloudflare D1 binds every
