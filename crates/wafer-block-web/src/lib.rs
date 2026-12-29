@@ -202,11 +202,7 @@ impl WebConfig {
             folder: config.str_or("web_root", DEFAULT_WEB_ROOT).to_string(),
             prefix: normalize_web_prefix(config.str("web_prefix"))?,
             spa: config.bool("web_spa").unwrap_or(DEFAULT_WEB_SPA),
-            // A storage key does not start with a `/`.
-            index_file: config
-                .str_or("web_index", DEFAULT_WEB_INDEX)
-                .trim_start_matches('/')
-                .to_string(),
+            index_file: index_name(config.str("web_index")).to_string(),
             cache_max_age: config
                 .str("cache_max_age")
                 .parse()
@@ -253,27 +249,44 @@ fn normalize_web_prefix(prefix: &str) -> Result<String, WaferError> {
         .to_string())
 }
 
+/// The name of the index file as a storage key: without a slash at either end,
+/// and [`DEFAULT_WEB_INDEX`] when nothing is left.
+fn index_name(index_file: &str) -> &str {
+    match index_file.trim_matches('/') {
+        "" => DEFAULT_WEB_INDEX,
+        name => name,
+    }
+}
+
 /// The files `path`, a request path in its one spelling
 /// ([`http_codec::canonical_path`]), can mean, in the order they are looked
 /// for; `None` when it names no file.
 ///
 /// The names are paths in the site's folder, without a slash at either end.
-/// The root means `index_file`. A name without an extension is a file, a page
-/// or a folder: `/about` means `about`, `about.html` and `about/<index_file>`.
+/// The root `/` means `index_file`. A name without an extension is a file, a
+/// page or a folder: `/about` means `about`, `about.html` and
+/// `about/<index_file>`.
+///
+/// `index_file` is read like the block's `web_index`: slashes at its ends are
+/// dropped, and an empty one is `index.html`.
 ///
 /// No file is named by a path in another spelling, by one with a segment that
 /// is no file name (bytes that are not UTF-8, or a `/`, a `\` or a control
-/// character in it), or by the path of a dotfile, `.well-known` excepted.
+/// character in it), or by the path of a dotfile, `.well-known` excepted. That
+/// holds for the root too: where the name of `index_file`, or of a folder in
+/// it, begins with a dot, `/` names no file.
+///
+/// The empty path names nothing. A caller that takes a prefix of its own off
+/// the path passes `/` when nothing is left.
 pub fn file_names(path: &str, index_file: &str) -> Option<Vec<String>> {
+    let index_file = index_name(index_file);
     if !path.starts_with('/') || http_codec::canonical_path(path) != path {
         return None;
     }
     let name = decode_path(path)?;
 
     // Storage key: the name without the slash it starts with and the one
-    // it may end in. The root has no name left: it means the index file,
-    // rather than an empty key (which storage rejects as `InvalidArgument`,
-    // not `NotFound`).
+    // it may end in. The root has no name left: it means the index file.
     let key = match name.trim_matches('/') {
         "" => index_file,
         key => key,
@@ -283,8 +296,8 @@ pub fn file_names(path: &str, index_file: &str) -> Option<Vec<String>> {
     }
 
     let mut names = vec![key.to_string()];
-    // Only a clean URL (no extension, non-empty) can mean a page or a folder.
-    if !key.is_empty() && Path::new(key).extension().is_none() {
+    // Only a clean URL (no extension) can mean a page or a folder.
+    if Path::new(key).extension().is_none() {
         names.push(format!("{key}.html"));
         names.push(format!("{key}/{index_file}"));
     }
@@ -935,6 +948,34 @@ mod tests {
             let ctx = ScriptedStorageCtx::new(vec![Ok(())]);
             get(&block, path, &ctx).await.expect("the file is served");
             assert_eq!(ctx.calls(), vec![key.to_string()], "{path}");
+        }
+    }
+
+    /// An index file with a name that begins with a dot, or in a folder with
+    /// one, is what single-page mode shows, at the root as at every address
+    /// that names no other file. Without that mode the root names no file.
+    #[tokio::test]
+    async fn single_page_mode_shows_an_index_file_with_a_dot_at_the_root() {
+        for index in [".index.html", ".app/index.html"] {
+            for (path, before) in [("/", vec![]), ("/a.txt", vec!["a.txt"])] {
+                let block =
+                    init_with(format!(r#"{{"web_spa":true,"web_index":"{index}"}}"#).as_bytes())
+                        .await;
+                let mut answers: Vec<_> = before
+                    .iter()
+                    .map(|_| Err(err(ErrorCode::NotFound, "missing")))
+                    .collect();
+                answers.push(Ok(()));
+                let ctx = ScriptedStorageCtx::new(answers);
+                get(&block, path, &ctx).await.expect("the index file");
+                assert_eq!(ctx.calls(), [before, vec![index]].concat(), "{path}");
+            }
+
+            let block = init_with(format!(r#"{{"web_index":"{index}"}}"#).as_bytes()).await;
+            let ctx = ScriptedStorageCtx::new(vec![Ok(())]);
+            let refused = get(&block, "/", &ctx).await.expect_err("no file");
+            assert_eq!(refused.code, ErrorCode::NotFound);
+            assert!(ctx.calls().is_empty());
         }
     }
 

@@ -20,18 +20,41 @@ fn the_names_of_every_address_in_the_table() {
     }
 }
 
+fn some(names: &[&str]) -> Option<Vec<String>> {
+    Some(names.iter().map(ToString::to_string).collect())
+}
+
 #[test]
-fn the_index_file_has_the_name_it_is_given() {
+fn the_index_file_has_the_name_it_is_given_without_outer_slashes() {
+    for index in ["start.html", "/start.html", "/start.html/"] {
+        assert_eq!(file_names("/", index), some(&["start.html"]), "{index}");
+        assert_eq!(
+            file_names("/docs", index),
+            some(&["docs", "docs.html", "docs/start.html"]),
+            "{index}"
+        );
+    }
+}
+
+#[test]
+fn an_empty_index_file_is_index_html() {
+    for index in ["", "/"] {
+        assert_eq!(file_names("/", index), some(&["index.html"]), "{index:?}");
+        assert_eq!(
+            file_names("/docs", index),
+            some(&["docs", "docs.html", "docs/index.html"]),
+            "{index:?}"
+        );
+    }
+}
+
+#[test]
+fn the_root_names_no_file_where_the_index_file_is_a_dotfile() {
+    for index in [".index.html", ".app/index.html", "app/.index.html"] {
+        assert_eq!(file_names("/", index), None, "{index}");
+    }
     assert_eq!(
-        file_names("/", "start.html"),
-        Some(vec!["start.html".to_string()])
-    );
-    assert_eq!(
-        file_names("/docs/", "start.html"),
-        Some(vec![
-            "docs".to_string(),
-            "docs.html".to_string(),
-            "docs/start.html".to_string()
-        ])
+        file_names("/", ".well-known/index.html"),
+        some(&[".well-known/index.html"])
     );
 }
