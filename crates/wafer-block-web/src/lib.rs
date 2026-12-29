@@ -120,35 +120,23 @@ impl WebBlock {
             return err_not_found("Not found");
         };
 
-        // What follows it names the file. A path that names none is answered
-        // like a file that is not there.
-        let Some(name) = decode_path(&rest) else {
-            return if config.spa && !has_dotfile(&rest) {
+        // What follows it names the file; the prefix itself is the root of the
+        // site. A path that names none is answered like a file that is not
+        // there, and a dotfile's as not found in SPA mode too.
+        let rest = if rest.is_empty() { "/" } else { &rest };
+        let Some(names) = file_names(rest, &config.index_file) else {
+            return if config.spa && !has_dotfile(rest) {
                 serve_index_spa(ctx, config).await
             } else {
                 err_not_found("Not found")
             };
         };
+        let key = names[0].as_str();
 
-        // Storage key: the name without the slash it starts with and the one
-        // it may end in. The root and the prefix itself have no name left:
-        // they serve the index file, rather than asking storage for an empty
-        // key (which it rejects as `InvalidArgument`, not `NotFound`, so it
-        // would never reach the SPA fallback below).
-        let key = match name.trim_matches('/') {
-            "" => config.index_file.as_str(),
-            key => key,
-        };
-
-        if has_dotfile(key) {
-            return err_not_found("Not found");
-        }
-
-        // Three-attempt fallback chain: bare key -> `<key>.html` -> `<key>/<index>`.
-        // The helper retries only on `ErrorCode::NotFound`; any other storage
-        // error (PermissionDenied, Internal, …) propagates immediately so the
-        // caller sees the real failure instead of a synthetic 404.
-        match try_serve_static(ctx, &config.folder, key, &config.index_file).await {
+        // The next name is tried only on `ErrorCode::NotFound`; any other
+        // storage error (PermissionDenied, Internal, …) propagates immediately
+        // so the caller sees the real failure instead of a synthetic 404.
+        match try_serve_static(ctx, &config.folder, &names).await {
             Ok((data, info)) => {
                 // The type storage recorded, unless it recorded none or the
                 // unknown type: then the one table, by the key's extension.
@@ -265,6 +253,44 @@ fn normalize_web_prefix(prefix: &str) -> Result<String, WaferError> {
         .to_string())
 }
 
+/// The files `path`, a request path in its one spelling
+/// ([`http_codec::canonical_path`]), can mean, in the order they are looked
+/// for; `None` when it names no file.
+///
+/// The names are paths in the site's folder, without a slash at either end.
+/// The root means `index_file`. A name without an extension is a file, a page
+/// or a folder: `/about` means `about`, `about.html` and `about/<index_file>`.
+///
+/// No file is named by a path in another spelling, by one with a segment that
+/// is no file name (bytes that are not UTF-8, or a `/`, a `\` or a control
+/// character in it), or by the path of a dotfile, `.well-known` excepted.
+pub fn file_names(path: &str, index_file: &str) -> Option<Vec<String>> {
+    if !path.starts_with('/') || http_codec::canonical_path(path) != path {
+        return None;
+    }
+    let name = decode_path(path)?;
+
+    // Storage key: the name without the slash it starts with and the one
+    // it may end in. The root has no name left: it means the index file,
+    // rather than an empty key (which storage rejects as `InvalidArgument`,
+    // not `NotFound`).
+    let key = match name.trim_matches('/') {
+        "" => index_file,
+        key => key,
+    };
+    if has_dotfile(key) {
+        return None;
+    }
+
+    let mut names = vec![key.to_string()];
+    // Only a clean URL (no extension, non-empty) can mean a page or a folder.
+    if !key.is_empty() && Path::new(key).extension().is_none() {
+        names.push(format!("{key}.html"));
+        names.push(format!("{key}/{index_file}"));
+    }
+    Some(names)
+}
+
 /// The file path that `path`, part of a request path, spells: each
 /// `/`-separated segment percent-decoded once.
 ///
@@ -335,46 +361,33 @@ fn cache_control(key: &str, content_type: &str, config: &WebConfig) -> String {
     format!("public, max-age={}", config.cache_max_age)
 }
 
-/// Attempts to fetch a static asset by `key` from `folder`, falling back to
-/// `<key>.html` and `<key>/<index_file>` only when the previous attempt returned
-/// `ErrorCode::NotFound`. Any other error code propagates immediately.
-///
-/// This contains the original "extension-less key fallback" logic from `handle()`
-/// but threads error-code information through the chain so callers can
-/// distinguish "file genuinely missing" from "storage refused / errored".
+fn err_missing(key: &str) -> WaferError {
+    WaferError {
+        code: ErrorCode::NotFound,
+        message: format!("static asset not found: {key}"),
+        meta: vec![],
+    }
+}
+
+/// Fetches the first of `names` that is there from `folder`, going on to the
+/// next only when the previous attempt returned `ErrorCode::NotFound`. Any
+/// other error code propagates immediately, so callers can distinguish "file
+/// genuinely missing" from "storage refused / errored".
 async fn try_serve_static(
     ctx: &dyn Context,
     folder: &str,
-    key: &str,
-    index_file: &str,
+    names: &[String],
 ) -> Result<(Vec<u8>, store::ObjectInfo), WaferError> {
-    // First attempt: the bare key.
-    match store::get(ctx, folder, key).await {
-        Ok(r) => return Ok(r),
-        Err(e) if e.code != ErrorCode::NotFound => return Err(e),
-        Err(_) => {}
+    let mut missing = err_missing(&names[0]);
+    for (tried, name) in names.iter().enumerate() {
+        match store::get(ctx, folder, name).await {
+            // Whatever the last of several names returns is final.
+            Err(e) if e.code == ErrorCode::NotFound && tried > 0 => missing = e,
+            Err(e) if e.code == ErrorCode::NotFound => {}
+            answer => return answer,
+        }
     }
-
-    // NotFound on bare key. Only retry with `.html` / directory index if the
-    // key looks like a clean URL (no extension, non-empty).
-    if key.is_empty() || Path::new(key).extension().is_some() {
-        return Err(WaferError {
-            code: ErrorCode::NotFound,
-            message: format!("static asset not found: {key}"),
-            meta: vec![],
-        });
-    }
-
-    // Second attempt: `<key>.html`.
-    let html_key = format!("{key}.html");
-    match store::get(ctx, folder, &html_key).await {
-        Ok(r) => return Ok(r),
-        Err(e) if e.code != ErrorCode::NotFound => return Err(e),
-        Err(_) => {}
-    }
-
-    // Third attempt: `<key>/<index_file>`. Whatever this returns is final.
-    store::get(ctx, folder, &format!("{key}/{index_file}")).await
+    Err(missing)
 }
 
 async fn serve_index_spa(ctx: &dyn Context, config: &WebConfig) -> OutputStream {
@@ -626,11 +639,15 @@ mod tests {
         );
     }
 
+    fn names(path: &str) -> Vec<String> {
+        file_names(path, DEFAULT_WEB_INDEX).expect("the path names a file")
+    }
+
     #[tokio::test]
     async fn try_serve_static_propagates_permission_denied_on_bare_key() {
         let ctx =
             ScriptedStorageCtx::new(vec![Err(err(ErrorCode::PermissionDenied, "WRAP denied"))]);
-        let result = try_serve_static(&ctx, "public", "page", "index.html").await;
+        let result = try_serve_static(&ctx, "public", &names("/page")).await;
         let e = result.expect_err("must propagate PermissionDenied");
         assert_eq!(e.code, ErrorCode::PermissionDenied);
         assert_eq!(ctx.calls(), vec!["page".to_string()]);
@@ -643,7 +660,7 @@ mod tests {
             Err(err(ErrorCode::NotFound, "missing")),
             Ok(()),
         ]);
-        let result = try_serve_static(&ctx, "public", "page", "index.html").await;
+        let result = try_serve_static(&ctx, "public", &names("/page")).await;
         assert!(result.is_ok(), "third attempt should succeed");
         assert_eq!(
             ctx.calls(),
@@ -658,7 +675,7 @@ mod tests {
     #[tokio::test]
     async fn try_serve_static_does_not_retry_for_keys_with_extension() {
         let ctx = ScriptedStorageCtx::new(vec![Err(err(ErrorCode::NotFound, "missing"))]);
-        let result = try_serve_static(&ctx, "public", "app.js", "index.html").await;
+        let result = try_serve_static(&ctx, "public", &names("/app.js")).await;
         let e = result.expect_err("must propagate NotFound without retry");
         assert_eq!(e.code, ErrorCode::NotFound);
         assert_eq!(ctx.calls(), vec!["app.js".to_string()]);
@@ -670,7 +687,7 @@ mod tests {
             Err(err(ErrorCode::NotFound, "missing")),
             Err(err(ErrorCode::Internal, "disk read fail")),
         ]);
-        let result = try_serve_static(&ctx, "public", "page", "index.html").await;
+        let result = try_serve_static(&ctx, "public", &names("/page")).await;
         let e = result.expect_err("Internal must propagate");
         assert_eq!(e.code, ErrorCode::Internal);
         assert_eq!(
