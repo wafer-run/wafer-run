@@ -44,6 +44,9 @@ pub fn scaffold(name: &str) -> anyhow::Result<()> {
 // Rust scaffold
 // ---------------------------------------------------------------------------
 
+/// The crate is `block-{block_name}` and its type `Block`, so that every block
+/// name works: on its own a name can be one that cargo or Rust refuses, such as
+/// `2048`, `self` or `wafer-sdk`.
 fn scaffold_rust(dir: &Path, full_name: &str, block_name: &str) -> anyhow::Result<()> {
     // Standalone workspace + cdylib Cargo.toml.
     let cargo_toml = format!(
@@ -52,7 +55,7 @@ resolver = "2"
 members = ["."]
 
 [package]
-name = "{block_name}"
+name = "block-{block_name}"
 version = "0.1.0"
 edition = "2021"
 
@@ -74,7 +77,7 @@ wafer-block = {{ git = "https://github.com/wafer-run/wafer-run.git", package = "
     let lib_rs = format!(
         r#"use wafer_sdk::*;
 
-struct {struct_name};
+struct Block;
 
 #[wafer_block(
     name = "{full_name}",
@@ -82,14 +85,12 @@ struct {struct_name};
     interface = "handler@v1",
     summary = "A WAFER block: {full_name}"
 )]
-impl {struct_name} {{
+impl Block {{
     fn handle(_msg: Message, body: Vec<u8>) -> GuestResult {{
         GuestResult::respond(body)
     }}
 }}
-"#,
-        struct_name = to_struct_name(block_name),
-        full_name = full_name
+"#
     );
     write_file(&src_dir, "lib.rs", &lib_rs)?;
 
@@ -143,18 +144,4 @@ fn write_test_fixture(dir: &Path) -> anyhow::Result<()> {
 fn write_file(dir: &Path, name: &str, content: &str) -> anyhow::Result<()> {
     let path = dir.join(name);
     std::fs::write(&path, content).with_context(|| format!("Failed to write {}", path.display()))
-}
-
-/// Convert a kebab-case block name to PascalCase for a Rust struct.
-///
-/// Examples: "my-block" → "MyBlock", "auth" → "Auth"
-fn to_struct_name(s: &str) -> String {
-    s.split('-')
-        .map(|part| {
-            let mut chars = part.chars();
-            chars.next().map_or_else(String::new, |first| {
-                first.to_uppercase().collect::<String>() + chars.as_str()
-            })
-        })
-        .collect()
 }

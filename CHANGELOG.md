@@ -3340,6 +3340,9 @@
 - **`wafer new` creates a block that builds.** The template left out the
   `version` that `#[wafer_block]` requires. The new block answers with the
   body it was sent, and `tests/echo.expected.json` checks that it does.
+- **`wafer new` works for every block name.** The crate it writes is
+  `block-{name}` and its type `Block`. Before, both took the block's name, and
+  one such as `acme/2048` or `acme/self` did not build.
 - **Local storage: the key of a folder is not an object.** `get` and
   `get_streaming` answer `NotFound` for it, as S3 does for a key it does not
   have, and also for a key below an object (`a.txt/b`) and for a name the
