@@ -4,19 +4,20 @@
 
 ### Breaking changes
 
-- **The discovery documents describe the sign-in and the A2A addresses that a
-  program has.** `wafer_core::discovery::generate_openapi` and
-  `generate_agent_card` take them from their caller, where every document
-  named a JWT bearer scheme and every card the address `<server>/a2a`.
-  - Both take a `SignIn` after `effective_auth`. `SignIn::BearerJwt` writes
-    what was written before. With `SignIn::Nobody` a document holds the public
-    endpoints alone and names no security scheme.
-  - `generate_agent_card` takes `interfaces: &[A2aInterface]` in the place of
-    `server_url`, and returns `Option<Value>`: `None` without an interface,
-    because a card is about an agent that answers somewhere.
-  - Who has to act: a caller of either. Pass `SignIn::BearerJwt` if tokens are
-    checked. Name each A2A address that is served, and serve no card when the
-    answer is `None`.
+- **There is no `wafer_core::discovery::generate_agent_card`.** The card it
+  wrote was not valid by the present A2A specification, and named the address
+  `<server>/a2a` whether or not an agent answered there.
+  - Who has to act: a program that called it. Remove the call and the address
+    the card was served at. A program that has an A2A agent writes its own
+    card.
+
+- **`wafer_core::discovery::generate_openapi` takes how somebody signs in**, a
+  `SignIn` after `effective_auth`. Every document named a JWT bearer scheme.
+  - `SignIn::BearerJwt` writes the document that was written before. With
+    `SignIn::Nobody` it holds the public endpoints alone and names no security
+    scheme.
+  - Who has to act: every caller. Pass `SignIn::BearerJwt` if the program
+    checks tokens, and `SignIn::Nobody` if it has no accounts.
 
 - **`wafer new` has no `--lang`.** It creates a Rust block, the one language
   with an SDK. `--lang go` wrote a project that could not build: the Go SDK
