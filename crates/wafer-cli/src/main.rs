@@ -28,7 +28,6 @@ mod wasm_stubs;
 
 use std::path::PathBuf;
 
-use anyhow::Context;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -44,13 +43,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Create a new WAFER block project.
+    /// Create a new WAFER block project, in Rust.
     New {
         /// Block name in {org}/{block} format (e.g. myorg/my-block).
         name: String,
-        /// Programming language: rust | go.
-        #[arg(long, default_value = "rust")]
-        lang: String,
     },
     /// Build the block in the current directory.
     Build,
@@ -161,10 +157,8 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::New { name, lang } => {
-            let language = detect::Lang::from_str(&lang)
-                .with_context(|| format!("Invalid --lang value: {lang:?}"))?;
-            scaffold::scaffold(&name, language)?;
+        Commands::New { name } => {
+            scaffold::scaffold(&name)?;
         }
         Commands::Build => {
             build::build(&std::env::current_dir()?)?;

@@ -9,17 +9,6 @@ pub enum Lang {
     Go,
 }
 
-impl Lang {
-    /// Parse a language string from the CLI (case-insensitive).
-    pub fn from_str(s: &str) -> anyhow::Result<Self> {
-        match s.to_ascii_lowercase().as_str() {
-            "rust" | "rs" => Ok(Lang::Rust),
-            "go" | "golang" => Ok(Lang::Go),
-            other => bail!("Unknown language {other:?}. Supported: rust, go"),
-        }
-    }
-}
-
 /// Detect the language of an existing block project in `dir` by inspecting
 /// well-known files.
 ///
