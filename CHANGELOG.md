@@ -4,6 +4,21 @@
 
 ### Breaking changes
 
+- **There is no `wafer_core::discovery::generate_agent_card`.** The card it
+  wrote was not valid by the present A2A specification, and named the address
+  `<server>/a2a` whether or not an agent answered there.
+  - Who has to act: a program that called it. Remove the call and the address
+    the card was served at. A program that has an A2A agent writes its own
+    card.
+
+- **`wafer_core::discovery::generate_openapi` takes how somebody signs in**, a
+  `SignIn` after `effective_auth`. Every document named a JWT bearer scheme.
+  - `SignIn::BearerJwt` writes the document that was written before. With
+    `SignIn::Nobody` it holds the public endpoints alone and names no security
+    scheme.
+  - Who has to act: every caller. Pass `SignIn::BearerJwt` if the program
+    checks tokens, and `SignIn::Nobody` if it has no accounts.
+
 - **`wafer new` has no `--lang`.** It creates a Rust block, the one language
   with an SDK. `--lang go` wrote a project that could not build: the Go SDK
   it named was never published. `wafer build` still builds a project with a

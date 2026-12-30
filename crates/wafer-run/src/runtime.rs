@@ -434,7 +434,7 @@ impl Wafer {
     }
 
     /// Return `BlockInfo` for every registered block. Used by consumers to
-    /// generate discovery documents (e.g., OpenAPI, A2A agent.json) without
+    /// generate discovery documents (e.g., OpenAPI, a WebMCP manifest) without
     /// having to maintain a duplicate registry.
     ///
     /// Each entry is the `BlockInfo` registration read from the block — its

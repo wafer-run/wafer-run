@@ -1,4 +1,4 @@
-//! Discovery document generation — OpenAPI 3.1 and A2A AgentCard.
+//! Discovery document generation — OpenAPI 3.1 and WebMCP tool manifests.
 
 use std::borrow::{Borrow, Cow};
 
@@ -54,14 +54,6 @@ fn extract_params(schema: &Value, location: &str) -> Vec<Value> {
             })
         })
         .collect()
-}
-
-/// Build a slug from a URL path suitable for use in a skill id.
-/// Strips leading `/`, removes braces, and replaces `/` with `_`.
-fn path_to_slug(path: &str) -> String {
-    path.trim_start_matches('/')
-        .replace(['{', '}'], "")
-        .replace('/', "_")
 }
 
 // ---------------------------------------------------------------------------
@@ -2015,6 +2007,18 @@ fn rewrite_schema_map(node: &Value, renames: &Renames) -> Value {
     )
 }
 
+/// How a caller of the described endpoints says who they are, as the consumer's
+/// router checks it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignIn {
+    /// Nobody can sign in, so nobody has a level above
+    /// [`AuthLevel::Public`]: the document holds the public endpoints alone,
+    /// whatever `caller` it is generated for, and names no security scheme.
+    Nobody,
+    /// `Authorization: Bearer <JWT>`.
+    BearerJwt,
+}
+
 /// Generate an OpenAPI 3.1 JSON document describing the schema-carrying
 /// endpoints `caller` is allowed to invoke.
 ///
@@ -2025,7 +2029,8 @@ fn rewrite_schema_map(node: &Value, renames: &Renames) -> Value {
 /// why that is an argument and not `ep.auth` — or `None` for an endpoint
 /// the consumer does not publish, which is left out of the document as
 /// though it were never declared. The same level decides whether the
-/// operation carries a `security` requirement.
+/// operation carries a `security` requirement. `sign_in` says how a caller
+/// meets it.
 ///
 /// Operations are keyed by method and path. `Wafer::seal()` refuses two
 /// endpoints declaring the same method on the same route
@@ -2036,6 +2041,7 @@ pub fn generate_openapi<B: Borrow<BlockInfo>>(
     blocks: &[B],
     caller: AuthLevel,
     effective_auth: impl Fn(&BlockInfo, &BlockEndpoint) -> Option<AuthLevel>,
+    sign_in: SignIn,
     project_name: &str,
     project_description: &str,
     server_url: &str,
@@ -2044,6 +2050,7 @@ pub fn generate_openapi<B: Borrow<BlockInfo>>(
         &declarations(blocks),
         caller,
         &effective_auth,
+        sign_in,
         project_name,
         project_description,
         server_url,
@@ -2054,10 +2061,15 @@ fn openapi_over(
     blocks: &[&BlockInfo],
     caller: AuthLevel,
     effective_auth: &dyn Fn(&BlockInfo, &BlockEndpoint) -> Option<AuthLevel>,
+    sign_in: SignIn,
     project_name: &str,
     project_description: &str,
     server_url: &str,
 ) -> Value {
+    let caller = match sign_in {
+        SignIn::Nobody => AuthLevel::Public,
+        SignIn::BearerJwt => caller,
+    };
     let mut paths: serde_json::Map<String, Value> = serde_json::Map::new();
 
     // `hoist_defs_into_components` runs once per schema, against state that
@@ -2182,16 +2194,18 @@ fn openapi_over(
     if !components.is_empty() {
         components_obj.insert("schemas".into(), Value::Object(components));
     }
-    components_obj.insert(
-        "securitySchemes".into(),
-        json!({
-            "bearerAuth": {
-                "type": "http",
-                "scheme": "bearer",
-                "bearerFormat": "JWT"
-            }
-        }),
-    );
+    if sign_in == SignIn::BearerJwt {
+        components_obj.insert(
+            "securitySchemes".into(),
+            json!({
+                "bearerAuth": {
+                    "type": "http",
+                    "scheme": "bearer",
+                    "bearerFormat": "JWT"
+                }
+            }),
+        );
+    }
 
     json!({
         "openapi": "3.1.0",
@@ -2205,115 +2219,6 @@ fn openapi_over(
         ],
         "paths": paths,
         "components": components_obj
-    })
-}
-
-// ---------------------------------------------------------------------------
-// generate_agent_card
-// ---------------------------------------------------------------------------
-
-/// Generate an A2A AgentCard JSON document whose skills are the
-/// schema-carrying endpoints `caller` is allowed to invoke.
-///
-/// Filtered exactly as [`generate_openapi`] is: an endpoint whose
-/// `effective_auth` level is above `caller`, or which `effective_auth`
-/// answers `None` for (not published), is omitted.
-pub fn generate_agent_card<B: Borrow<BlockInfo>>(
-    blocks: &[B],
-    caller: AuthLevel,
-    effective_auth: impl Fn(&BlockInfo, &BlockEndpoint) -> Option<AuthLevel>,
-    project_name: &str,
-    project_description: &str,
-    server_url: &str,
-) -> Value {
-    agent_card_over(
-        &declarations(blocks),
-        caller,
-        &effective_auth,
-        project_name,
-        project_description,
-        server_url,
-    )
-}
-
-fn agent_card_over(
-    blocks: &[&BlockInfo],
-    caller: AuthLevel,
-    effective_auth: &dyn Fn(&BlockInfo, &BlockEndpoint) -> Option<AuthLevel>,
-    project_name: &str,
-    project_description: &str,
-    server_url: &str,
-) -> Value {
-    let mut skills: Vec<Value> = Vec::new();
-
-    for block in blocks {
-        for ep in &block.endpoints {
-            if !ep.has_schema() || effective_auth(block, ep).is_none_or(|level| level > caller) {
-                continue;
-            }
-
-            let path_slug = path_to_slug(&ep.path);
-            let method = method_key(ep.method);
-            let skill_id = format!("{}/{}_{}", block.name, method, path_slug);
-
-            let description = if !ep.description.is_empty() {
-                ep.description.clone()
-            } else {
-                ep.summary.clone()
-            };
-
-            let has_input = ep.input_schema.is_some();
-            let has_output = ep.output_schema.is_some();
-
-            let input_modes: Vec<&str> = if has_input {
-                vec!["application/json"]
-            } else {
-                vec![]
-            };
-            let output_modes: Vec<&str> = if has_output {
-                vec!["application/json"]
-            } else {
-                vec![]
-            };
-
-            let skill = json!({
-                "id": skill_id,
-                "name": ep.summary,
-                "description": description,
-                "tags": ep.tags,
-                "input_modes": input_modes,
-                "output_modes": output_modes,
-            });
-
-            skills.push(skill);
-        }
-    }
-
-    json!({
-        "name": project_name,
-        "description": project_description,
-        "version": "1.0.0",
-        "supported_interfaces": [
-            {
-                "url": format!("{}/a2a", server_url),
-                "protocol_binding": "JSONRPC",
-                "protocol_version": "1.0"
-            }
-        ],
-        "capabilities": {
-            "streaming": true,
-            "pushNotifications": false
-        },
-        "security_schemes": {
-            "bearerAuth": {
-                "type": "http",
-                "scheme": "bearer",
-                "bearerFormat": "JWT"
-            }
-        },
-        "default_input_modes": ["application/json"],
-        "default_output_modes": ["application/json"],
-        "skills": skills,
     })
 }
 
@@ -2677,12 +2582,12 @@ impl std::fmt::Display for WebMcpRefusalReport {
 /// Project the blocks' endpoint declarations into a WebMCP tool manifest,
 /// filtered to what `caller` is allowed to invoke.
 ///
-/// This is the third projection of `BlockInfo::endpoints`, alongside
-/// [`generate_openapi`] and [`generate_agent_card`], and is auth-filtered the
-/// same way they are: tools above `caller`'s level are omitted entirely —
-/// not marked unavailable. A name an agent cannot use is recon surface, so it
-/// never reaches the page. What sets it apart is that it is **opt-in**: only
-/// endpoints carrying `AgentTool` metadata appear. Carrying a schema is not
+/// This is the second projection of `BlockInfo::endpoints`, alongside
+/// [`generate_openapi`], and is auth-filtered the same way: tools above
+/// `caller`'s level are omitted entirely — not marked unavailable. A name an
+/// agent cannot use is recon surface, so it never reaches the page. What sets
+/// it apart is that it is **opt-in**: only endpoints carrying `AgentTool`
+/// metadata appear. Carrying a schema is not
 /// consent to being called by an agent.
 ///
 /// Each emitted tool carries `name`, `description`, `inputSchema`, and
@@ -3554,8 +3459,7 @@ mod tests {
         ) -> usize {
             let level = AuthLevel::Admin;
             [
-                generate_openapi(blocks, level, auth, "p", "d", "u"),
-                generate_agent_card(blocks, level, auth, "p", "d", "u"),
+                generate_openapi(blocks, level, auth, SignIn::BearerJwt, "p", "d", "u"),
                 generate_webmcp(blocks, level, auth),
                 generate_webmcp_declared_auth(blocks, level),
                 generate_webmcp_report(blocks, level, auth).0,
@@ -3563,9 +3467,9 @@ mod tests {
             ]
             .len()
         }
-        assert_eq!(all(&owned, auth), 6);
-        assert_eq!(all(&borrowed, auth), 6);
-        assert_eq!(all(&shared, auth), 6);
+        assert_eq!(all(&owned, auth), 5);
+        assert_eq!(all(&borrowed, auth), 5);
+        assert_eq!(all(&shared, auth), 5);
     }
 
     /// A block whose endpoints exercise every generator: a schema-carrying
@@ -3599,15 +3503,15 @@ mod tests {
     }
 
     /// `effective_auth` answering `None` takes an endpoint out of every
-    /// document, as though it were never declared: no path, no skill, no
-    /// tool, no refusal.
+    /// document, as though it were never declared: no path, no tool,
+    /// no refusal.
     #[test]
     fn an_unpublished_endpoint_is_in_no_document() {
         let blocks = [filter_fixture()];
         let served = |_: &BlockInfo, ep: &BlockEndpoint| (!ep.server_only).then_some(ep.auth);
         let level = AuthLevel::Admin;
 
-        let openapi = generate_openapi(&blocks, level, served, "p", "d", "u");
+        let openapi = generate_openapi(&blocks, level, served, SignIn::BearerJwt, "p", "d", "u");
         assert!(
             openapi["paths"].get("/b/filter/items/{id}").is_some(),
             "{openapi}"
@@ -3616,11 +3520,6 @@ mod tests {
             openapi["paths"].get("/b/filter/secret/{id}").is_none(),
             "{openapi}"
         );
-
-        let card = generate_agent_card(&blocks, level, served, "p", "d", "u");
-        let card = card.to_string();
-        assert!(card.contains("test/filter/get_b_filter_items_id"), "{card}");
-        assert!(!card.contains("secret"), "{card}");
 
         let (manifest, refused) = generate_webmcp_report(&blocks, level, served);
         assert_eq!(tool_names(&manifest), vec!["get_item".to_string()]);
@@ -4152,6 +4051,22 @@ mod tests {
         }
     }
 
+    /// Where nobody can sign in, the document holds the public endpoints alone,
+    /// whoever it is for, and names no way to sign in.
+    #[test]
+    fn openapi_without_a_sign_in_offers_none() {
+        let blocks = [test_block()];
+        let auth = |_: &BlockInfo, ep: &BlockEndpoint| Some(ep.auth);
+        for caller in [AuthLevel::Public, AuthLevel::Admin] {
+            let doc = generate_openapi(&blocks, caller, auth, SignIn::Nobody, "P", "", "/");
+            assert_eq!(openapi_paths(&doc), vec!["/b/test/api/login"]);
+            let text = doc.to_string();
+            for absent in ["bearer", "JWT", "security"] {
+                assert!(!text.contains(absent), "{absent}: {text}");
+            }
+        }
+    }
+
     // 1. openapi_basic_structure
     #[test]
     fn openapi_basic_structure() {
@@ -4160,6 +4075,7 @@ mod tests {
             &[block],
             AuthLevel::Admin,
             |_, ep| Some(ep.auth),
+            SignIn::BearerJwt,
             "My Project",
             "A test project",
             "https://example.com",
@@ -4180,6 +4096,7 @@ mod tests {
             &[block],
             AuthLevel::Admin,
             |_, ep| Some(ep.auth),
+            SignIn::BearerJwt,
             "P",
             "",
             "https://x.com",
@@ -4210,6 +4127,7 @@ mod tests {
             &[block],
             AuthLevel::Admin,
             |_, ep| Some(ep.auth),
+            SignIn::BearerJwt,
             "P",
             "",
             "https://x.com",
@@ -4234,6 +4152,7 @@ mod tests {
             &[block],
             AuthLevel::Admin,
             |_, ep| Some(ep.auth),
+            SignIn::BearerJwt,
             "P",
             "",
             "https://x.com",
@@ -4252,6 +4171,7 @@ mod tests {
             &[block],
             AuthLevel::Admin,
             |_, ep| Some(ep.auth),
+            SignIn::BearerJwt,
             "P",
             "",
             "https://x.com",
@@ -4281,6 +4201,7 @@ mod tests {
             &[block],
             AuthLevel::Admin,
             |_, ep| Some(ep.auth),
+            SignIn::BearerJwt,
             "P",
             "",
             "https://x.com",
@@ -4301,6 +4222,7 @@ mod tests {
             &[block],
             AuthLevel::Admin,
             |_, ep| Some(ep.auth),
+            SignIn::BearerJwt,
             "P",
             "",
             "https://x.com",
@@ -4328,6 +4250,7 @@ mod tests {
             &blocks,
             AuthLevel::Admin,
             |_, ep| Some(ep.auth),
+            SignIn::BearerJwt,
             "t",
             "t",
             "https://x.test",
@@ -4383,6 +4306,7 @@ mod tests {
             &blocks,
             AuthLevel::Admin,
             |_, ep| Some(ep.auth),
+            SignIn::BearerJwt,
             "t",
             "t",
             "https://x.test",
@@ -4498,6 +4422,7 @@ mod tests {
             &blocks,
             AuthLevel::Admin,
             |_, ep| Some(ep.auth),
+            SignIn::BearerJwt,
             "t",
             "t",
             "https://x.test",
@@ -4577,6 +4502,7 @@ mod tests {
             &blocks,
             AuthLevel::Admin,
             |_, ep| Some(ep.auth),
+            SignIn::BearerJwt,
             "t",
             "t",
             "https://x.test",
@@ -4626,6 +4552,7 @@ mod tests {
             &[block],
             AuthLevel::Admin,
             |_, ep| Some(ep.auth),
+            SignIn::BearerJwt,
             "P",
             "d",
             "https://x.com",
@@ -4745,6 +4672,7 @@ mod tests {
             &blocks,
             AuthLevel::Admin,
             |_, ep| Some(ep.auth),
+            SignIn::BearerJwt,
             "t",
             "t",
             "https://x.test",
@@ -4793,6 +4721,7 @@ mod tests {
             blocks,
             AuthLevel::Admin,
             |_, ep| Some(ep.auth),
+            SignIn::BearerJwt,
             "t",
             "t",
             "https://x.test",
@@ -5165,6 +5094,7 @@ mod tests {
             &blocks,
             AuthLevel::Admin,
             |_, ep| Some(ep.auth),
+            SignIn::BearerJwt,
             "t",
             "t",
             "https://x.test",
@@ -5237,6 +5167,7 @@ mod tests {
             &blocks,
             AuthLevel::Admin,
             |_, ep| Some(ep.auth),
+            SignIn::BearerJwt,
             "t",
             "t",
             "https://x.test",
@@ -5271,104 +5202,7 @@ mod tests {
         );
     }
 
-    // 8. agent_card_basic_structure
-    #[test]
-    fn agent_card_basic_structure() {
-        let block = test_block();
-        let card = generate_agent_card(
-            &[block],
-            AuthLevel::Admin,
-            |_, ep| Some(ep.auth),
-            "My Project",
-            "A test project",
-            "https://example.com",
-        );
-
-        assert_eq!(card["name"], "My Project");
-        assert_eq!(card["description"], "A test project");
-        assert_eq!(card["version"], "1.0.0");
-        assert_eq!(
-            card["supported_interfaces"][0]["url"],
-            "https://example.com/a2a"
-        );
-        assert_eq!(
-            card["supported_interfaces"][0]["protocol_binding"],
-            "JSONRPC"
-        );
-    }
-
-    // 9. agent_card_skills_from_schema_endpoints
-    #[test]
-    fn agent_card_skills_from_schema_endpoints() {
-        let block = test_block();
-        let card = generate_agent_card(
-            &[block],
-            AuthLevel::Admin,
-            |_, ep| Some(ep.auth),
-            "P",
-            "",
-            "https://x.com",
-        );
-
-        let skills = card["skills"].as_array().unwrap();
-        // Only 2 schema endpoints (login + me); health has no schema
-        assert_eq!(
-            skills.len(),
-            2,
-            "should have 2 skills (schema endpoints only)"
-        );
-
-        let login_skill = skills.iter().find(|s| s["name"] == "Login").unwrap();
-        assert_eq!(login_skill["tags"], json!(["auth"]));
-
-        let me_skill = skills
-            .iter()
-            .find(|s| s["name"] == "Get current user")
-            .unwrap();
-        assert_eq!(me_skill["tags"], json!(["auth", "users"]));
-    }
-
-    // 10. agent_card_skill_ids_include_block_name
-    #[test]
-    fn agent_card_skill_ids_include_block_name() {
-        let block = test_block();
-        let card = generate_agent_card(
-            &[block],
-            AuthLevel::Admin,
-            |_, ep| Some(ep.auth),
-            "P",
-            "",
-            "https://x.com",
-        );
-
-        let skills = card["skills"].as_array().unwrap();
-        for skill in skills {
-            let id = skill["id"].as_str().unwrap();
-            assert!(
-                id.starts_with("test/block/"),
-                "skill id '{id}' should start with block name 'test/block/'"
-            );
-        }
-    }
-
-    // 11. agent_card_capabilities_defaults
-    #[test]
-    fn agent_card_capabilities_defaults() {
-        let block = test_block();
-        let card = generate_agent_card(
-            &[block],
-            AuthLevel::Admin,
-            |_, ep| Some(ep.auth),
-            "P",
-            "",
-            "https://x.com",
-        );
-
-        assert_eq!(card["capabilities"]["streaming"], true);
-        assert_eq!(card["capabilities"]["pushNotifications"], false);
-    }
-
-    // Caller scoping of the two discovery documents.
+    // Caller scoping of the OpenAPI document.
 
     fn openapi_paths(doc: &Value) -> Vec<String> {
         doc["paths"]
@@ -5379,15 +5213,6 @@ mod tests {
             .collect()
     }
 
-    fn agent_card_skill_names(card: &Value) -> Vec<String> {
-        card["skills"]
-            .as_array()
-            .expect("skills array")
-            .iter()
-            .map(|s| s["name"].as_str().expect("skill name").to_string())
-            .collect()
-    }
-
     #[test]
     fn openapi_omits_endpoints_above_the_caller() {
         let blocks = [test_block()];
@@ -5395,6 +5220,7 @@ mod tests {
             &blocks,
             AuthLevel::Public,
             |_, ep| Some(ep.auth),
+            SignIn::BearerJwt,
             "P",
             "",
             "u",
@@ -5405,6 +5231,7 @@ mod tests {
             &blocks,
             AuthLevel::Authenticated,
             |_, ep| Some(ep.auth),
+            SignIn::BearerJwt,
             "P",
             "",
             "u",
@@ -5423,10 +5250,26 @@ mod tests {
         let blocks = [test_block()];
         let admin_mount = |_: &BlockInfo, _: &BlockEndpoint| Some(AuthLevel::Admin);
 
-        let public = generate_openapi(&blocks, AuthLevel::Public, admin_mount, "P", "", "u");
+        let public = generate_openapi(
+            &blocks,
+            AuthLevel::Public,
+            admin_mount,
+            SignIn::BearerJwt,
+            "P",
+            "",
+            "u",
+        );
         assert!(openapi_paths(&public).is_empty(), "got {public}");
 
-        let admin = generate_openapi(&blocks, AuthLevel::Admin, admin_mount, "P", "", "u");
+        let admin = generate_openapi(
+            &blocks,
+            AuthLevel::Admin,
+            admin_mount,
+            SignIn::BearerJwt,
+            "P",
+            "",
+            "u",
+        );
         assert_eq!(
             admin["paths"]["/b/test/api/login"]["post"]["security"][0]["bearerAuth"],
             json!([]),
@@ -5458,6 +5301,7 @@ mod tests {
             &blocks,
             AuthLevel::Public,
             |_, ep| Some(ep.auth),
+            SignIn::BearerJwt,
             "P",
             "",
             "u",
@@ -5469,6 +5313,7 @@ mod tests {
             &blocks,
             AuthLevel::Admin,
             |_, ep| Some(ep.auth),
+            SignIn::BearerJwt,
             "P",
             "",
             "u",
@@ -5478,41 +5323,6 @@ mod tests {
                 .get("AdminOnlySecret")
                 .is_some(),
             "{admin}"
-        );
-    }
-
-    #[test]
-    fn agent_card_omits_endpoints_above_the_caller() {
-        let blocks = [test_block()];
-        let public = generate_agent_card(
-            &blocks,
-            AuthLevel::Public,
-            |_, ep| Some(ep.auth),
-            "P",
-            "",
-            "u",
-        );
-        assert_eq!(agent_card_skill_names(&public), vec!["Login"]);
-
-        let admin_mount = |_: &BlockInfo, _: &BlockEndpoint| Some(AuthLevel::Admin);
-        let public_under_admin_mount =
-            generate_agent_card(&blocks, AuthLevel::Public, admin_mount, "P", "", "u");
-        assert!(
-            agent_card_skill_names(&public_under_admin_mount).is_empty(),
-            "got {public_under_admin_mount}"
-        );
-
-        let signed_in = generate_agent_card(
-            &blocks,
-            AuthLevel::Authenticated,
-            |_, ep| Some(ep.auth),
-            "P",
-            "",
-            "u",
-        );
-        assert_eq!(
-            agent_card_skill_names(&signed_in),
-            vec!["Login", "Get current user"]
         );
     }
 
@@ -8086,6 +7896,7 @@ mod tests {
             &[block],
             AuthLevel::Admin,
             |_, ep| Some(ep.auth),
+            SignIn::BearerJwt,
             "T",
             "D",
             "https://example.test",
