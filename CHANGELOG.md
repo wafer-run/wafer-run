@@ -4,6 +4,20 @@
 
 ### Breaking changes
 
+- **The discovery documents describe the sign-in and the A2A addresses that a
+  program has.** `wafer_core::discovery::generate_openapi` and
+  `generate_agent_card` take them from their caller, where every document
+  named a JWT bearer scheme and every card the address `<server>/a2a`.
+  - Both take a `SignIn` after `effective_auth`. `SignIn::BearerJwt` writes
+    what was written before. With `SignIn::Nobody` a document holds the public
+    endpoints alone and names no security scheme.
+  - `generate_agent_card` takes `interfaces: &[A2aInterface]` in the place of
+    `server_url`, and returns `Option<Value>`: `None` without an interface,
+    because a card is about an agent that answers somewhere.
+  - Who has to act: a caller of either. Pass `SignIn::BearerJwt` if tokens are
+    checked. Name each A2A address that is served, and serve no card when the
+    answer is `None`.
+
 - **`wafer new` has no `--lang`.** It creates a Rust block, the one language
   with an SDK. `--lang go` wrote a project that could not build: the Go SDK
   it named was never published. `wafer build` still builds a project with a
