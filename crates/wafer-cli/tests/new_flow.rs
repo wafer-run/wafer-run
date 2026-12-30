@@ -56,13 +56,20 @@ fn use_this_checkout(project: &Path) {
 #[test]
 fn a_new_block_builds_and_passes_its_test() {
     let tmp = tempdir().unwrap();
-    wafer(tmp.path(), &["new", "acme/my-block"]);
-    let project = tmp.path().join("my-block");
-    use_this_checkout(&project);
+    // The last three are block names that cargo or Rust refuses as they are:
+    // a leading digit, a keyword, and the name of one of its dependencies.
+    for name in ["my-block", "2048", "self", "wafer-sdk"] {
+        wafer(tmp.path(), &["new", &format!("acme/{name}")]);
+        let project = tmp.path().join(name);
+        use_this_checkout(&project);
 
-    let built = wafer(&project, &["build"]);
-    assert!(built.contains("OK  acme/my-block v0.1.0"), "{built}");
+        let built = wafer(&project, &["build"]);
+        assert!(
+            built.contains(&format!("OK  acme/{name} v0.1.0")),
+            "{built}"
+        );
 
-    let tested = wafer(&project, &["test"]);
-    assert!(tested.contains("PASS  echo.json"), "{tested}");
+        let tested = wafer(&project, &["test"]);
+        assert!(tested.contains("PASS  echo.json"), "{tested}");
+    }
 }
