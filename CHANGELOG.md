@@ -4,6 +4,11 @@
 
 ### Breaking changes
 
+- **`wafer new` has no `--lang`.** It creates a Rust block, the one language
+  with an SDK. `--lang go` wrote a project that could not build: the Go SDK
+  it named was never published. `wafer build` still builds a project with a
+  `go.mod`. Who has to act: a script that passes `--lang rust` drops it.
+
 - **`wafer-run/security-headers` sends `Strict-Transport-Security:
   max-age=31536000`,** without `includeSubDomains; preload`. The header is
   about the host that answers and leaves the domain's other hosts to whoever
@@ -3332,6 +3337,9 @@
 
 ### Fixed
 
+- **`wafer new` creates a block that builds.** The template left out the
+  `version` that `#[wafer_block]` requires. The new block answers with the
+  body it was sent, and `tests/echo.expected.json` checks that it does.
 - **Local storage: the key of a folder is not an object.** `get` and
   `get_streaming` answer `NotFound` for it, as S3 does for a key it does not
   have, and also for a key below an object (`a.txt/b`) and for a name the

@@ -2,13 +2,13 @@ use std::path::Path;
 
 use anyhow::{bail, Context};
 
-use crate::{block_name::parse_org_block, detect::Lang};
+use crate::block_name::parse_org_block;
 
-/// Create a new block project directory for the given `name` and `lang`.
+/// Create a new Rust block project directory for the given `name`.
 ///
 /// `name` must be in `{org}/{block}` format. The directory created is named
 /// after the block segment (the part after "/").
-pub fn scaffold(name: &str, lang: Lang) -> anyhow::Result<()> {
+pub fn scaffold(name: &str) -> anyhow::Result<()> {
     // Validate name format.
     let (org, block_name) = parse_org_block(name)?;
     let block_name = block_name.as_str();
@@ -25,27 +25,17 @@ pub fn scaffold(name: &str, lang: Lang) -> anyhow::Result<()> {
     // build/package/publish/install.
     write_wafer_toml(dir, &org, block_name)?;
 
-    // Write the sample test fixture.
-    write_test_fixture(dir, block_name)?;
+    // Write the sample test.
+    write_test_fixture(dir)?;
 
-    match lang {
-        Lang::Rust => scaffold_rust(dir, name, block_name)?,
-        Lang::Go => scaffold_go(dir, name, block_name)?,
-    }
+    scaffold_rust(dir, name, block_name)?;
 
     println!("Created block project in ./{block_name}/");
     println!("  wafer.toml");
+    println!("  Cargo.toml");
+    println!("  src/lib.rs");
     println!("  tests/echo.json");
-    match lang {
-        Lang::Rust => {
-            println!("  Cargo.toml");
-            println!("  src/lib.rs");
-        }
-        Lang::Go => {
-            println!("  go.mod");
-            println!("  main.go");
-        }
-    }
+    println!("  tests/echo.expected.json");
 
     Ok(())
 }
@@ -88,12 +78,13 @@ struct {struct_name};
 
 #[wafer_block(
     name = "{full_name}",
+    version = "0.1.0",
     interface = "handler@v1",
-    summary = "A WAFER block"
+    summary = "A WAFER block: {full_name}"
 )]
 impl {struct_name} {{
-    fn handle(msg: Message, _body: Vec<u8>) -> GuestResult {{
-        GuestResult::respond(vec![])
+    fn handle(_msg: Message, body: Vec<u8>) -> GuestResult {{
+        GuestResult::respond(body)
     }}
 }}
 "#,
@@ -101,66 +92,6 @@ impl {struct_name} {{
         full_name = full_name
     );
     write_file(&src_dir, "lib.rs", &lib_rs)?;
-
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Go scaffold
-// ---------------------------------------------------------------------------
-
-fn scaffold_go(dir: &Path, full_name: &str, block_name: &str) -> anyhow::Result<()> {
-    let struct_name = to_struct_name(block_name);
-
-    let go_mod = format!(
-        r#"module {block_name}
-
-go 1.22
-
-require github.com/wafer-run/wafer-sdk-go v0.1.0
-"#
-    );
-    write_file(dir, "go.mod", &go_mod)?;
-
-    let main_go = format!(
-        r#"// {block_name} — WAFER block.
-package main
-
-import (
-	"encoding/json"
-
-	wafer "github.com/wafer-run/wafer-sdk-go"
-)
-
-// {struct_name} implements the wafer.Block interface.
-type {struct_name} struct{{}}
-
-// Info returns the block's identity metadata.
-func (b *{struct_name}) Info() wafer.BlockInfo {{
-	return wafer.BlockInfo{{
-		Name:         "{full_name}",
-		Version:      "0.1.0",
-		Interface:    "handler@v1",
-		Summary:      "A WAFER block",
-		InstanceMode: wafer.InstanceModePerNode,
-	}}
-}}
-
-// Handle processes an incoming message.
-func (b *{struct_name}) Handle(msg wafer.Message) wafer.BlockResult {{
-	// Echo the message kind back as a JSON response.
-	data, _ := json.Marshal(map[string]any{{
-		"kind": msg.Kind,
-	}})
-	return wafer.RespondBytes(data)
-}}
-
-func main() {{
-	wafer.Register(&{struct_name}{{}})
-}}
-"#,
-    );
-    write_file(dir, "main.go", &main_go)?;
 
     Ok(())
 }
@@ -184,21 +115,27 @@ summary = "A WAFER block: {org}/{block_name}"
     write_file(dir, "wafer.toml", &body)
 }
 
-fn write_test_fixture(dir: &Path, _block_name: &str) -> anyhow::Result<()> {
+/// Write one test for the block [`scaffold_rust`] writes: the body it is sent
+/// (`tests/echo.json`) and the result it must give (`tests/echo.expected.json`).
+/// `wafer test` reads both; a body is an array of its bytes.
+fn write_test_fixture(dir: &Path) -> anyhow::Result<()> {
     let tests_dir = dir.join("tests");
     std::fs::create_dir_all(&tests_dir)
         .with_context(|| format!("Failed to create {}", tests_dir.display()))?;
 
-    // The test runner parses fixtures as wafer_block::Message JSON.
-    // `data` is Vec<u8> which serde serializes as an array of byte values.
-    // "hello" in UTF-8 bytes: [104, 101, 108, 108, 111]
-    let fixture = serde_json::json!({
-        "kind": "run",
-        "data": [104, 101, 108, 108, 111],
-        "meta": []
+    let body = b"hello";
+    let request = serde_json::json!({ "kind": "run", "data": body, "meta": [] });
+    let expected = serde_json::json!({
+        "action": "Respond",
+        "response": { "data": body, "meta": [] },
+        "error": null,
+        "message": null,
     });
-    let json = serde_json::to_string_pretty(&fixture).context("Failed to serialize fixture")?;
-    write_file(&tests_dir, "echo.json", &(json + "\n"))?;
+    for (name, value) in [("echo.json", request), ("echo.expected.json", expected)] {
+        let json = serde_json::to_string_pretty(&value)
+            .with_context(|| format!("Failed to serialize {name}"))?;
+        write_file(&tests_dir, name, &(json + "\n"))?;
+    }
 
     Ok(())
 }
